@@ -1,12 +1,9 @@
-import React, { useState, useEffect } from 'react'
+import { useState } from 'react'
 import {
   Send,
-  FileEdit,
-  Sparkles,
   AlertCircle,
   ArrowLeft,
   UploadCloud,
-  Image as ImageIcon,
   X,
   CheckCircle2,
   Palette
@@ -22,7 +19,6 @@ export default function NewCheckView({
   const [selectedProfileId, setSelectedProfileId] = useState(
     brandProfiles[0]?.id || ''
   )
-  const [visualAsset, setVisualAsset] = useState('peltz.jpg')
   const [draftText, setDraftText] = useState(
     'Acme Solutions provides an enterprise-grade governance platform. We are offering the best in class solution at cheap rates to all new customers, guaranteed to eliminate 100% of errors.'
   )
@@ -34,12 +30,9 @@ export default function NewCheckView({
   const [fileError, setFileError] = useState('')
   const [validationError, setValidationError] = useState('')
 
-  // Sync selectedProfileId when brandProfiles updates (e.g. loaded from MongoDB Atlas)
-  useEffect(() => {
-    if (brandProfiles?.length > 0 && !brandProfiles.some((p) => p.id === selectedProfileId)) {
-      setSelectedProfileId(brandProfiles[0].id)
-    }
-  }, [brandProfiles, selectedProfileId])
+  const activeProfileId = brandProfiles?.some((p) => p.id === selectedProfileId)
+    ? selectedProfileId
+    : (brandProfiles[0]?.id || '')
 
   const handleFileChange = (e) => {
     const file = e.target.files?.[0]
@@ -83,7 +76,6 @@ export default function NewCheckView({
   const handleLoadSampleDraft = () => {
     setTitle('Acme Q4 Enterprise Marketing Campaign')
     setChannel('Email Marketing')
-    setVisualAsset('peltz.jpg')
     setDraftText(
       'Acme Solutions provides an enterprise-grade governance platform. We are offering the best in class solution at cheap rates to all new customers, guaranteed to eliminate 100% of errors.'
     )
@@ -92,7 +84,6 @@ export default function NewCheckView({
   const handleLoadAdCreativeDraft = () => {
     setTitle('Instagram Retargeting Campaign Creative')
     setChannel('Ad Copy')
-    setVisualAsset('peltz.jpg')
     setDraftText(
       'Acme Solutions is offering an innovative enterprise-grade governance platform. Sign up today for qualifying enterprise accounts.'
     )
@@ -101,7 +92,6 @@ export default function NewCheckView({
   const handleLoadCleanDraft = () => {
     setTitle('SOC-2 Compliance Update Newsletter')
     setChannel('Newsletter')
-    setVisualAsset('security-badge.svg')
     setDraftText(
       'Acme Solutions delivers an enterprise-grade governance platform. We are pleased to announce full SOC-2 Type II and ISO 27001 compliance for all hosted accounts.'
     )
@@ -113,23 +103,28 @@ export default function NewCheckView({
       setValidationError('Please enter draft content text or choose one of the sample drafts above.')
       return
     }
+    if (draftText.length > 25000) {
+      setValidationError('Draft content exceeds the 25,000 character maximum limit.')
+      return
+    }
 
     if (isAuditing) return // Prevent rapid double-clicks
     setValidationError('')
     setIsAuditing(true)
 
     try {
-      const selectedProfile = brandProfiles.find((p) => p.id === selectedProfileId)
+      const selectedProfile = brandProfiles.find((p) => p.id === activeProfileId)
       await onSubmitCheck({
         title: title || 'Untitled Content Draft',
         channel,
-        brandProfileId: selectedProfileId,
+        brandProfileId: activeProfileId,
         brandProfileName: selectedProfile?.name || 'Standard Brand Profile',
         draftText,
         assetFile
       })
     } catch (err) {
-      setValidationError('Audit check failed: ' + (err.message || 'Please verify network connection.'))
+      setValidationError(err?.response?.data?.error || err?.friendlyMessage || 'Audit check failed: ' + (err.message || 'Please verify network connection.'))
+    } finally {
       setIsAuditing(false)
     }
   }
@@ -224,7 +219,7 @@ export default function NewCheckView({
             Target Brand Profile
           </label>
           <select
-            value={selectedProfileId}
+            value={activeProfileId}
             onChange={(e) => setSelectedProfileId(e.target.value)}
             className="w-full px-4 py-2.5 rounded-lg border border-gray-200 focus:outline-none focus:ring-2 focus:ring-[#142B4A]/20 focus:border-[#142B4A] text-sm text-[#202833] bg-white font-medium"
           >

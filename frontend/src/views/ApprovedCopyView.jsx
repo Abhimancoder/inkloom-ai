@@ -1,15 +1,13 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import {
   BookmarkCheck,
   Plus,
   Trash2,
   Copy,
   Check,
-  Filter,
   Sparkles,
   Building2,
   Tag,
-  ArrowRight,
   TrendingUp,
   X
 } from 'lucide-react'
@@ -18,7 +16,8 @@ import { getApprovedCopy, createApprovedCopy, deleteApprovedCopy } from '../serv
 export default function ApprovedCopyView({ brandProfiles }) {
   const [selectedBrandId, setSelectedBrandId] = useState(brandProfiles[0]?.id || '')
   const [copyList, setCopyList] = useState([])
-  const [isLoading, setIsLoading] = useState(false)
+  const [loadedBrandId, setLoadedBrandId] = useState(null)
+  const [apiNotice, setApiNotice] = useState('')
   const [copiedId, setCopiedId] = useState(null)
   const [isModalOpen, setIsModalOpen] = useState(false)
 
@@ -30,57 +29,44 @@ export default function ApprovedCopyView({ brandProfiles }) {
   const [tags, setTags] = useState('')
   const [performanceNotes, setPerformanceNotes] = useState('')
 
-  // Sync selectedBrandId when brandProfiles change
-  useEffect(() => {
-    if (brandProfiles?.length > 0 && !brandProfiles.some((p) => p.id === selectedBrandId)) {
-      setSelectedBrandId(brandProfiles[0].id)
-    }
-  }, [brandProfiles])
-
-  // Fetch approved copy for selected brand (Brand-Isolated)
-  const loadApprovedCopy = async (brandId) => {
-    setIsLoading(true)
-    const data = await getApprovedCopy(brandId)
-    if (data) {
-      setCopyList(data)
-    } else {
-      // Fallback baseline if offline
-      setCopyList([
-        {
-          _id: 'seed_01',
-          title: 'Enterprise Platform Value Proposition',
-          channel: 'Email Marketing',
-          contentType: 'Value Proposition',
-          approvedText: 'TechCorp Solutions delivers an enterprise-grade governance platform engineered to significantly streamline compliance operations at competitive value.',
-          performanceNotes: 'Approved Q3 enterprise copy with 42% email engagement rate',
-          tags: ['enterprise-grade', 'governance', 'value', 'turnaround']
-        },
-        {
-          _id: 'seed_02',
-          title: 'SOC-2 Compliance & Security Standard',
-          channel: 'Newsletter',
-          contentType: 'Body Copy',
-          approvedText: 'We are pleased to confirm full SOC-2 Type II and ISO 27001 compliance across all hosted clusters, trusted by 500+ enterprises worldwide.',
-          performanceNotes: 'Legal and compliance approved standard messaging',
-          tags: ['security', 'soc-2', 'iso-27001', 'compliance']
-        },
-        {
-          _id: 'seed_03',
-          title: 'Audit Turnaround Improvement Announcement',
-          channel: 'Ad Copy',
-          contentType: 'Body Copy',
-          approvedText: 'Engineered to reduce manual review turnaround times by up to 60% without compromising brand accuracy or regulatory rigor.',
-          performanceNotes: 'Benchmark claim backed by verified customer case studies',
-          tags: ['turnaround', 'efficiency', 'accuracy', '60%']
-        }
-      ])
-    }
-    setIsLoading(false)
-  }
+  const activeBrandId = brandProfiles?.some((p) => p.id === selectedBrandId)
+    ? selectedBrandId
+    : (brandProfiles[0]?.id || '')
+  const isLoading = loadedBrandId !== activeBrandId
 
   useEffect(() => {
-    loadApprovedCopy(selectedBrandId)
-  }, [selectedBrandId])
+    let isCurrent = true
+
+    async function fetchBrandCopy() {
+      try {
+        const data = await getApprovedCopy(activeBrandId)
+        if (!isCurrent) return
+        setCopyList(data || [])
+        setApiNotice('')
+      } catch (err) {
+        if (!isCurrent) return
+        setApiNotice(err?.response?.data?.error || err?.friendlyMessage || 'Backend unavailable or sign-in required; showing sample local corpus.')
+        setCopyList([
+          {
+            _id: 'seed_01',
+            title: 'Enterprise Platform Value Proposition',
+            channel: 'Email Marketing',
+            contentType: 'Value Proposition',
+            approvedText: 'TechCorp Solutions delivers an enterprise-grade governance platform engineered to significantly streamline compliance operations at competitive value.',
+            performanceNotes: 'Sample baseline copy',
+            tags: ['enterprise-grade', 'governance', 'value']
+          }
+        ])
+      } finally {
+        if (isCurrent) setLoadedBrandId(activeBrandId)
+      }
+    }
+
+    void fetchBrandCopy()
+    return () => {
+      isCurrent = false
+    }
+  }, [activeBrandId])
 
   const handleCopyText = (id, text) => {
     navigator.clipboard.writeText(text)
@@ -89,12 +75,18 @@ export default function ApprovedCopyView({ brandProfiles }) {
   }
 
   const handleDelete = async (id) => {
+    setApiNotice('')
     try {
       await deleteApprovedCopy(id)
+      setCopyList((prev) => prev.filter((item) => (item._id || item.id) !== id))
     } catch (err) {
-      console.warn('Local state delete fallback')
+      setApiNotice(
+        err?.response?.data?.error ||
+        err?.friendlyMessage ||
+        err?.message ||
+        'Unable to delete approved copy record.'
+      )
     }
-    setCopyList((prev) => prev.filter((item) => (item._id || item.id) !== id))
   }
 
   const handleCreateSubmit = async (e) => {
@@ -103,7 +95,7 @@ export default function ApprovedCopyView({ brandProfiles }) {
 
     const newRecord = {
       title,
-      brandProfileId: selectedBrandId,
+      brandProfileId: activeBrandId,
       channel,
       contentType,
       approvedText,
@@ -115,22 +107,18 @@ export default function ApprovedCopyView({ brandProfiles }) {
       const created = await createApprovedCopy(newRecord)
       if (created) {
         setCopyList([created, ...copyList])
-      } else {
-        setCopyList([{ ...newRecord, _id: `local_${Date.now()}` }, ...copyList])
       }
+      setTitle('')
+      setApprovedText('')
+      setTags('')
+      setPerformanceNotes('')
+      setIsModalOpen(false)
     } catch (err) {
-      setCopyList([{ ...newRecord, _id: `local_${Date.now()}` }, ...copyList])
+      setApiNotice(err?.response?.data?.error || err?.friendlyMessage || err?.message || 'Unable to save approved copy without backend authorization.')
     }
-
-    // Reset and close
-    setTitle('')
-    setApprovedText('')
-    setTags('')
-    setPerformanceNotes('')
-    setIsModalOpen(false)
   }
 
-  const currentProfile = brandProfiles.find((p) => p.id === selectedBrandId) || brandProfiles[0]
+  const currentProfile = brandProfiles.find((p) => p.id === activeBrandId) || brandProfiles[0]
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
@@ -148,7 +136,7 @@ export default function ApprovedCopyView({ brandProfiles }) {
           <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-gray-200 shadow-2xs">
             <Building2 className="w-4 h-4 text-[#176B59]" />
             <select
-              value={selectedBrandId}
+              value={activeBrandId}
               onChange={(e) => setSelectedBrandId(e.target.value)}
               className="text-xs font-semibold text-[#142B4A] bg-transparent focus:outline-none cursor-pointer"
             >
@@ -169,6 +157,12 @@ export default function ApprovedCopyView({ brandProfiles }) {
           </button>
         </div>
       </div>
+
+      {apiNotice && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold">
+          {apiNotice}
+        </div>
+      )}
 
       {/* RAG Context Banner */}
       <div className="bg-white rounded-xl p-5 border border-gray-100 shadow-xs flex items-center justify-between gap-4">

@@ -6,8 +6,9 @@ import {
   RefreshCw
 } from 'lucide-react'
 import { checkBackendHealth } from '../services/api'
+import { getApiBaseUrl } from '../services/config'
 
-export default function SettingsView() {
+export default function SettingsView({ currentUser }) {
   const [health, setHealth] = useState(null)
   const [isChecking, setIsChecking] = useState(false)
 
@@ -89,15 +90,17 @@ export default function SettingsView() {
           </div>
 
           <div className="p-3 sm:p-3.5 rounded-lg bg-gray-50 border border-gray-100">
-            <span className="text-gray-400 block uppercase text-[10px] font-semibold">Port &amp; Host</span>
+            <span className="text-gray-400 block uppercase text-[10px] font-semibold">Configured API Base</span>
             <span className="font-bold text-gray-800 font-mono mt-0.5 block truncate">
-              localhost:5000 (MongoDB 27017)
+              {getApiBaseUrl() || 'Unconfigured (VITE_API_URL required)'}
             </span>
           </div>
 
           <div className="p-3 sm:p-3.5 rounded-lg bg-gray-50 border border-gray-100">
-            <span className="text-gray-400 block uppercase text-[10px] font-semibold">Database Name</span>
-            <span className="font-bold text-[#176B59] font-mono mt-0.5 block">inkloom</span>
+            <span className="text-gray-400 block uppercase text-[10px] font-semibold">Authenticated Session</span>
+            <span className="font-bold text-[#176B59] font-mono mt-0.5 block truncate">
+              {currentUser ? `${currentUser.role} (${currentUser.brandIds?.length || 0} brands)` : 'Not Signed In'}
+            </span>
           </div>
         </div>
       </div>

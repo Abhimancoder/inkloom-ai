@@ -1,60 +1,92 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import {
   Webhook,
   CheckCircle2,
   AlertCircle,
-  Clock,
-  Send,
   RefreshCw,
-  Sliders,
   ShieldCheck,
   MessageSquare,
   Globe,
   Share2,
-  FileText,
-  Lock,
-  ArrowRight
+  Lock
 } from 'lucide-react'
 import { getIntegrations, updateIntegration, getIntegrationEvents } from '../services/api'
 
-export default function IntegrationsView() {
+export default function IntegrationsView({ brandProfiles = [], currentUser = null }) {
+  const isAdmin = currentUser?.role === 'Admin'
+  const [selectedScope, setSelectedScope] = useState(
+    brandProfiles[0]?.id || (isAdmin ? '__global__' : '')
+  )
+  const [refreshNonce, setRefreshNonce] = useState(0)
   const [integrations, setIntegrations] = useState([])
   const [events, setEvents] = useState([])
-  const [isLoading, setIsLoading] = useState(false)
+  const [loadedKey, setLoadedKey] = useState('')
   const [isUpdating, setIsUpdating] = useState(null)
   const [saveNotice, setSaveNotice] = useState('')
+  const [loadError, setLoadError] = useState('')
 
-  const loadData = async () => {
-    setIsLoading(true)
-    const [configs, eventList] = await Promise.all([
-      getIntegrations(),
-      getIntegrationEvents()
-    ])
-    if (configs) setIntegrations(configs)
-    if (eventList) setEvents(eventList)
-    setIsLoading(false)
-  }
+  const activeScope =
+    brandProfiles.some((p) => p.id === selectedScope) || (isAdmin && selectedScope === '__global__')
+      ? selectedScope
+      : (brandProfiles[0]?.id || (isAdmin ? '__global__' : ''))
+  const effectiveBrandId = activeScope && activeScope !== '__global__' ? activeScope : null
+  const currentLoadKey = `${activeScope}:${refreshNonce}`
+  const isLoading = Boolean(activeScope && loadedKey !== currentLoadKey)
 
   useEffect(() => {
-    loadData()
-  }, [])
+    let isCurrent = true
+
+    async function fetchIntegrationState() {
+      if (!activeScope) return
+      try {
+        const [configs, eventList] = await Promise.all([
+          getIntegrations(effectiveBrandId),
+          getIntegrationEvents(effectiveBrandId)
+        ])
+        if (!isCurrent) return
+        setIntegrations(configs || [])
+        setEvents(eventList || [])
+        setLoadError('')
+      } catch (err) {
+        if (!isCurrent) return
+        setLoadError(
+          err?.response?.data?.error ||
+          err?.friendlyMessage ||
+          err?.message ||
+          'Sign in and connect backend to view live integration configs and webhook audit trail.'
+        )
+        setIntegrations([])
+        setEvents([])
+      } finally {
+        if (isCurrent) setLoadedKey(currentLoadKey)
+      }
+    }
+
+    void fetchIntegrationState()
+    return () => {
+      isCurrent = false
+    }
+  }, [activeScope, effectiveBrandId, currentLoadKey])
 
   const handleToggleMode = async (provider, currentMode) => {
     const nextMode = currentMode === 'live' ? 'simulation' : 'live'
     setIsUpdating(provider)
     try {
-      await updateIntegration(provider, { mode: nextMode })
+      const updated = await updateIntegration(provider, {
+        mode: nextMode,
+        brandProfileId: effectiveBrandId
+      })
       setIntegrations((prev) =>
         prev.map((c) =>
           c.provider === provider
-            ? { ...c, mode: nextMode, status: nextMode === 'live' ? 'Connected' : 'Test Mode' }
+            ? { ...c, ...(updated || { mode: nextMode, status: nextMode === 'live' ? 'Connected' : 'Test Mode' }) }
             : c
         )
       )
       setSaveNotice(`Switched ${provider} to ${nextMode} mode`)
       setTimeout(() => setSaveNotice(''), 2500)
     } catch (err) {
-      console.warn('Mode toggle fallback')
+      setLoadError(err?.response?.data?.error || err?.friendlyMessage || err?.message || `Failed to update ${provider} mode.`)
     }
     setIsUpdating(null)
   }
@@ -63,12 +95,15 @@ export default function IntegrationsView() {
     const nextEnabled = !currentEnabled
     setIsUpdating(provider)
     try {
-      await updateIntegration(provider, { enabled: nextEnabled })
+      await updateIntegration(provider, {
+        enabled: nextEnabled,
+        brandProfileId: effectiveBrandId
+      })
       setIntegrations((prev) =>
         prev.map((c) => (c.provider === provider ? { ...c, enabled: nextEnabled } : c))
       )
     } catch (err) {
-      console.warn('Toggle fallback')
+      setLoadError(err?.response?.data?.error || err?.friendlyMessage || err?.message || `Failed to toggle ${provider}.`)
     }
     setIsUpdating(null)
   }
@@ -90,7 +125,23 @@ export default function IntegrationsView() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {(brandProfiles.length > 0 || isAdmin) && (
+            <select
+              aria-label="Integration Brand Scope"
+              value={activeScope}
+              onChange={(e) => setSelectedScope(e.target.value)}
+              className="bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs font-semibold text-[#142B4A] focus:outline-none focus:ring-2 focus:ring-[#176B59]/20"
+            >
+              {isAdmin && <option value="__global__">Global Defaults (Admin)</option>}
+              {brandProfiles.map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name}
+                </option>
+              ))}
+            </select>
+          )}
+
           {saveNotice && (
             <span className="text-xs font-semibold text-[#2E7D32] bg-green-50 px-3 py-1.5 rounded-lg border border-green-200 flex items-center gap-1.5 animate-in fade-in">
               <CheckCircle2 className="w-3.5 h-3.5" />
@@ -99,7 +150,7 @@ export default function IntegrationsView() {
           )}
 
           <button
-            onClick={loadData}
+            onClick={() => setRefreshNonce((n) => n + 1)}
             disabled={isLoading}
             className="inline-flex items-center gap-2 bg-white hover:bg-gray-50 text-[#142B4A] border border-gray-200 text-xs font-semibold px-3.5 py-2.5 rounded-lg transition-colors shadow-2xs cursor-pointer"
           >
@@ -108,6 +159,13 @@ export default function IntegrationsView() {
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-[#B7791F] shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
 
       {/* Human Approval Gate Policy Card */}
       <div className="bg-white rounded-xl p-5 border border-gray-100 shadow-xs flex items-start gap-4">

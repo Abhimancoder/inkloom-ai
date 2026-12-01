@@ -1,34 +1,49 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import {
   CheckCircle,
   Building2,
   Save
 } from 'lucide-react'
 
+const EMPTY_PROFILE = {
+  name: '',
+  industry: '',
+  tone: '',
+  restrictedPhrases: [],
+  requiredTerms: [],
+  approvedClaims: []
+}
+
 export default function BrandGuidelinesView({
   brandProfiles,
   onSaveProfile
 }) {
-  const [selectedProfile, setSelectedProfile] = useState(brandProfiles[0])
+  const [selectedProfileId, setSelectedProfileId] = useState(brandProfiles[0]?.id || '')
+  const [draftEdits, setDraftEdits] = useState({})
   const [newRestrictedPhrase, setNewRestrictedPhrase] = useState('')
   const [newRequiredTerm, setNewRequiredTerm] = useState('')
   const [isSavedNotice, setIsSavedNotice] = useState(false)
+  const [saveError, setSaveError] = useState('')
+  const [localOnlyNotice, setLocalOnlyNotice] = useState('')
+  const [isSaving, setIsSaving] = useState(false)
 
-  // Local state for editing active profile
-  const [formData, setFormData] = useState({ ...brandProfiles[0] })
+  const selectedProfile = brandProfiles.find((p) => p.id === selectedProfileId) || brandProfiles[0]
+  const formData = (selectedProfile?.id && draftEdits[selectedProfile.id]) || selectedProfile || EMPTY_PROFILE
 
-  // Sync when brandProfiles updates (e.g. initial fetch from MongoDB Atlas)
-  useEffect(() => {
-    if (brandProfiles && brandProfiles.length > 0) {
-      const match = brandProfiles.find((p) => p.id === selectedProfile?.id) || brandProfiles[0]
-      setSelectedProfile(match)
-      setFormData({ ...match })
-    }
-  }, [brandProfiles])
+  const setFormData = (updater) => {
+    if (!selectedProfile?.id) return
+    setDraftEdits((prev) => {
+      const base = prev[selectedProfile.id] || selectedProfile
+      const nextValue = typeof updater === 'function' ? updater(base) : updater
+      return { ...prev, [selectedProfile.id]: nextValue }
+    })
+  }
 
   const handleSelectProfile = (profile) => {
-    setSelectedProfile(profile)
-    setFormData({ ...profile })
+    setSelectedProfileId(profile.id)
+    setIsSavedNotice(false)
+    setSaveError('')
+    setLocalOnlyNotice('')
   }
 
   const handleAddRestrictedPhrase = (e) => {
@@ -65,11 +80,39 @@ export default function BrandGuidelinesView({
     }))
   }
 
-  const handleSave = (e) => {
+  const handleSave = async (e) => {
     e.preventDefault()
-    onSaveProfile(formData)
-    setIsSavedNotice(true)
-    setTimeout(() => setIsSavedNotice(false), 2500)
+    if (isSaving) return
+    setIsSaving(true)
+    setSaveError('')
+    setIsSavedNotice(false)
+    setLocalOnlyNotice('')
+
+    try {
+      const res = await onSaveProfile(formData)
+      if (res?.persisted === false) {
+        setLocalOnlyNotice('Saved in local preview only (configure/sign in to backend to persist).')
+      } else {
+        if (selectedProfile?.id) {
+          setDraftEdits((prev) => {
+            const next = { ...prev }
+            delete next[selectedProfile.id]
+            return next
+          })
+        }
+        setIsSavedNotice(true)
+        setTimeout(() => setIsSavedNotice(false), 2500)
+      }
+    } catch (err) {
+      setSaveError(
+        err?.response?.data?.error ||
+        err?.friendlyMessage ||
+        err?.message ||
+        'Unable to save brand guidelines.'
+      )
+    } finally {
+      setIsSaving(false)
+    }
   }
 
   return (
@@ -90,6 +133,18 @@ export default function BrandGuidelinesView({
           </span>
         )}
       </div>
+
+      {saveError && (
+        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-[#C62828] font-semibold">
+          {saveError}
+        </div>
+      )}
+
+      {localOnlyNotice && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold">
+          {localOnlyNotice}
+        </div>
+      )}
 
       {/* Brand Profile Selector Cards (1 col phone, 2 col tablet/desktop) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">

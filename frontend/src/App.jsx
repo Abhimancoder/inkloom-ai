@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import Sidebar from './components/Sidebar'
 import Header from './components/Header'
+import LoginModal from './components/LoginModal'
 import DashboardView from './views/DashboardView'
 import NewCheckView from './views/NewCheckView'
 import FindingsView from './views/FindingsView'
@@ -30,13 +31,19 @@ import {
 
 import {
   checkBackendHealth,
+  restoreAuthSession,
+  logoutUser,
   getBrandProfiles,
   getContentChecks,
   getContentCheckDetail,
   submitContentCheck,
   submitReviewDecision,
+  getReviewDecisions,
+  getMonitoringStats,
   updateBrandProfile
 } from './services/api'
+import { subscribeAuthExpired } from './services/authSession'
+import { isApiConfigured, API_UNCONFIGURED_MESSAGE } from './services/config'
 
 export default function App() {
   const [currentView, setCurrentView] = useState('dashboard')
@@ -47,63 +54,133 @@ export default function App() {
   const [reviewQueue, setReviewQueue] = useState(SAMPLE_REVIEW_QUEUE)
   const [selectedCheck, setSelectedCheck] = useState(SAMPLE_CONTENT_CHECKS[0])
   const [dbConnected, setDbConnected] = useState(false)
+  const [currentUser, setCurrentUser] = useState(null)
+  const [isLoginModalOpen, setIsLoginModalOpen] = useState(false)
+  const [authNotice, setAuthNotice] = useState('')
+  const [monitoringStats, setMonitoringStats] = useState(null)
 
-  // 1. Initial Data Fetch from MongoDB Atlas Backend
+  const loadAuthenticatedWorkspaceData = async () => {
+    try {
+      const [remoteProfiles, remoteChecks, remoteReviews, monStats] = await Promise.all([
+        getBrandProfiles().catch(() => null),
+        getContentChecks().catch(() => null),
+        getReviewDecisions().catch(() => []),
+        getMonitoringStats().catch(() => null)
+      ])
+
+      if (remoteProfiles && remoteProfiles.length > 0) {
+        const formattedProfiles = remoteProfiles.map((p) => ({
+          ...p,
+          id: p._id || p.id,
+          ruleCount: (p.restrictedPhrases?.length || 0) + (p.requiredTerms?.length || 0)
+        }))
+        setBrandProfiles(formattedProfiles)
+      }
+
+      if (remoteChecks && remoteChecks.length > 0) {
+        const formattedChecks = remoteChecks.map((c) => ({
+          ...c,
+          id: c._id || c.id
+        }))
+        setChecks(formattedChecks)
+        setSelectedCheck(formattedChecks[0])
+
+        const decisionByCheckId = new Map()
+        ;(remoteReviews || []).forEach((r) => {
+          const cid = String(r.checkId?._id || r.checkId || '')
+          if (cid && !decisionByCheckId.has(cid)) decisionByCheckId.set(cid, r)
+        })
+
+        const syncedQueue = formattedChecks.map((c) => {
+          const cid = String(c._id || c.id)
+          const existingRev = decisionByCheckId.get(cid)
+          const isFinal = ['Approved', 'Changes Requested', 'Dismissed'].includes(c.status)
+          return {
+            id: existingRev?._id || `rev_${cid}`,
+            checkId: cid,
+            title: c.title,
+            channel: c.channel,
+            brandProfile: c.brandProfileName,
+            submittedBy: c.submittedBy,
+            submittedAgo: c.createdAt ? new Date(c.createdAt).toLocaleDateString() : 'Recent',
+            criticalIssues: c.criticalCount || 0,
+            warningIssues: c.warningCount || 0,
+            status: isFinal ? c.status : 'Pending Decision',
+            reviewerName: existingRev?.reviewerName || null,
+            reviewerRole: existingRev?.reviewerRole || null,
+            reviewerNotes: existingRev?.reviewerNotes || ''
+          }
+        })
+        setReviewQueue(syncedQueue)
+      }
+
+      if (monStats) {
+        setMonitoringStats(monStats)
+      }
+    } catch {
+      // Handled safely by individual state banners
+    }
+  }
+
+  // 1. Initial Backend Health & Session Restoration
   useEffect(() => {
+    const unsubscribe = subscribeAuthExpired((reason) => {
+      setCurrentUser(null)
+      setAuthNotice(reason || 'Session expired. Please sign in again.')
+      setIsLoginModalOpen(true)
+    })
+
     async function initData() {
       const health = await checkBackendHealth()
-      if (health?.database?.connected) {
-        setDbConnected(true)
+      const connected = Boolean(health?.database?.connected)
+      setDbConnected(connected)
 
-        // Fetch profiles from MongoDB
-        const remoteProfiles = await getBrandProfiles()
-        if (remoteProfiles && remoteProfiles.length > 0) {
-          const formattedProfiles = remoteProfiles.map((p) => ({
-            ...p,
-            id: p._id || p.id,
-            ruleCount: (p.restrictedPhrases?.length || 0) + (p.requiredTerms?.length || 0)
-          }))
-          setBrandProfiles(formattedProfiles)
+      if (connected && isApiConfigured()) {
+        const restored = await restoreAuthSession()
+        if (restored?.user) {
+          setCurrentUser(restored.user)
+          await loadAuthenticatedWorkspaceData()
         }
-
-        // Fetch checks from MongoDB
-        const remoteChecks = await getContentChecks()
-        if (remoteChecks && remoteChecks.length > 0) {
-          const formattedChecks = remoteChecks.map((c) => ({
-            ...c,
-            id: c._id || c.id
-          }))
-          setChecks(formattedChecks)
-        }
-      } else {
-        setDbConnected(false)
       }
     }
 
-    initData()
+    void initData()
+    return unsubscribe
   }, [])
 
-  // 2. Submit Content Check via Backend API (Falls back to client engine if offline)
-  const handleAuditSubmit = async ({ title, channel, brandProfileId, brandProfileName, draftText, assetFile }) => {
-    try {
-      // Build payload: use FormData if an image asset is attached
+  const handleLoginSuccess = async (user) => {
+    setCurrentUser(user)
+    setAuthNotice('')
+    const health = await checkBackendHealth()
+    if (health?.database?.connected) {
+      setDbConnected(true)
+      await loadAuthenticatedWorkspaceData()
+    }
+  }
+
+  const handleLogout = async () => {
+    await logoutUser()
+    setCurrentUser(null)
+    setBrandProfiles(SAMPLE_BRAND_PROFILES)
+    setChecks(SAMPLE_CONTENT_CHECKS)
+    setFindings(SAMPLE_FINDINGS)
+    setReviewQueue(SAMPLE_REVIEW_QUEUE)
+    setMonitoringStats(null)
+  }
+
+  // 2. Submit Content Check via Authenticated Backend API (honest offline text-only fallback)
+  const handleAuditSubmit = async ({ title, channel, brandProfileId, draftText, assetFile }) => {
+    if (currentUser && dbConnected && isApiConfigured()) {
       let payload
       if (assetFile) {
         payload = new FormData()
         payload.append('title', title || 'Untitled Content Check')
         payload.append('channel', channel)
         payload.append('brandProfileId', brandProfileId)
-        payload.append('submittedBy', 'Content Author (Current User)')
         payload.append('draftText', draftText)
         payload.append('asset', assetFile)
       } else {
-        payload = {
-          title,
-          channel,
-          brandProfileId,
-          submittedBy: 'Content Author (Current User)',
-          draftText
-        }
+        payload = { title, channel, brandProfileId, draftText }
       }
 
       const result = await submitContentCheck(payload)
@@ -125,7 +202,6 @@ export default function App() {
         setFindings(savedFindings)
         setSelectedCheck(savedCheck)
 
-        // Add to review queue
         const newQueueItem = {
           id: `rev_${Date.now()}`,
           checkId: savedCheck.id,
@@ -143,8 +219,6 @@ export default function App() {
         setCurrentView('findings')
         return
       }
-    } catch (err) {
-      console.warn('[Inkloom] Backend API not responding, using deterministic client fallback:', err.message)
     }
 
     // Client-side fallback if backend is offline
@@ -204,18 +278,23 @@ export default function App() {
       statusType = 'warning'
     }
 
+    const visualAuditNotice = assetFile
+      ? 'Your image was attached, but full visual audit (Sharp decoding, ColorThief palette extraction, and WCAG contrast verification) could not run because an authenticated live backend connection is not active. Only local text checks executed.'
+      : null
+
     const newCheckRecord = {
       id: `chk_${Date.now()}`,
       title: title || 'Untitled Content Check',
       channel: channel || 'Email Marketing',
       brandProfileName: profile.name,
-      submittedBy: 'Content Author (Current User)',
+      submittedBy: currentUser?.name || 'Local Preview User',
       status,
       statusType,
       criticalCount: critCount,
       warningCount: warnCount,
       passedCount: passCount,
-      draftText
+      draftText,
+      visualAuditNotice
     }
 
     setChecks((previousChecks) => [newCheckRecord, ...previousChecks])
@@ -300,43 +379,70 @@ export default function App() {
     setFindings(matched)
   }
 
-  // 4. Update brand profile in MongoDB or local state
+  // 4. Update brand profile in MongoDB (never masks backend rejection/errors as saved)
   const handleSaveProfile = async (updatedProfile) => {
-    if (dbConnected && updatedProfile._id) {
-      try {
-        const saved = await updateBrandProfile(updatedProfile._id, updatedProfile)
-        if (saved) {
-          setBrandProfiles((prev) =>
-            prev.map((p) => ((p._id || p.id) === (saved._id || saved.id) ? { ...saved, id: saved._id || saved.id } : p))
-          )
-          return
-        }
-      } catch (err) {
-        console.warn('Error updating profile in MongoDB:', err.message)
+    const allowedPayload = {
+      name: updatedProfile.name,
+      industry: updatedProfile.industry,
+      status: updatedProfile.status,
+      tone: updatedProfile.tone,
+      restrictedPhrases: updatedProfile.restrictedPhrases,
+      requiredTerms: updatedProfile.requiredTerms,
+      approvedClaims: updatedProfile.approvedClaims,
+      visualGuidance: updatedProfile.visualGuidance,
+      brandColors: updatedProfile.brandColors,
+      typography: updatedProfile.typography,
+      logoGuidance: updatedProfile.logoGuidance,
+      imageryGuidelines: updatedProfile.imageryGuidelines,
+      approvedPalette: updatedProfile.approvedPalette,
+      primaryColor: updatedProfile.primaryColor,
+      secondaryColor: updatedProfile.secondaryColor,
+      backgroundColor: updatedProfile.backgroundColor,
+      contrastTarget: updatedProfile.contrastTarget,
+      contrastLevel: updatedProfile.contrastLevel,
+      logoReferenceUrl: updatedProfile.logoReferenceUrl,
+      clearSpaceRule: updatedProfile.clearSpaceRule
+    }
+    const cleanPayload = Object.fromEntries(
+      Object.entries(allowedPayload).filter(([, v]) => v !== undefined)
+    )
+
+    if (currentUser && dbConnected && isApiConfigured()) {
+      const targetId = updatedProfile._id || updatedProfile.id
+      const saved = await updateBrandProfile(targetId, cleanPayload)
+      if (!saved) {
+        throw new Error('Brand profile update did not return a saved record.')
       }
+      setBrandProfiles((prev) =>
+        prev.map((p) => ((p._id || p.id) === (saved._id || saved.id) ? { ...saved, id: saved._id || saved.id } : p))
+      )
+      return { persisted: true, profile: saved }
+    }
+
+    if (isApiConfigured() && !currentUser) {
+      throw new Error('Sign in required to save brand guidelines to the server.')
     }
 
     setBrandProfiles((prev) =>
       prev.map((p) => (p.id === updatedProfile.id ? updatedProfile : p))
     )
+    return { persisted: false }
   }
 
-  // 5. Submit review decision to MongoDB or local state
-  const handleReviewDecision = async (queueItemId, decision, reviewerNotes = '', reviewerRole = 'Brand Manager', reviewerName = 'Abhiman') => {
+  // 5. Submit review decision to MongoDB (or honest local preview state)
+  const handleReviewDecision = async (queueItemId, decision, reviewerNotes = '') => {
     const targetItem = reviewQueue.find((q) => q.id === queueItemId)
+    let persisted = false
+    let webhookResults = null
 
-    if (dbConnected && targetItem?.checkId) {
-      try {
-        await submitReviewDecision({
-          checkId: targetItem.checkId,
-          decision,
-          reviewerName,
-          reviewerRole,
-          reviewerNotes
-        })
-      } catch (err) {
-        console.warn('Error saving decision to MongoDB:', err.message)
-      }
+    if (currentUser && dbConnected && targetItem?.checkId && /^[a-f0-9]{24}$/i.test(String(targetItem.checkId))) {
+      const apiRes = await submitReviewDecision({
+        checkId: targetItem.checkId,
+        decision,
+        reviewerNotes
+      })
+      persisted = true
+      webhookResults = apiRes?.webhookResults || null
     }
 
     setReviewQueue((prev) =>
@@ -346,6 +452,8 @@ export default function App() {
               ...item,
               status: decision,
               decisionTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              reviewerName: currentUser?.name || 'Local Preview',
+              reviewerRole: currentUser?.role || 'Local Mode',
               reviewerNotes: reviewerNotes || `Marked as ${decision}`
             }
           : item
@@ -361,6 +469,8 @@ export default function App() {
         )
       )
     }
+
+    return { persisted, webhookResults }
   }
 
   // If user opens Public Landing Page
@@ -388,6 +498,12 @@ export default function App() {
   return (
     <div className="flex min-h-screen bg-[#F5F7FA] text-[#202833] font-sans antialiased">
       <AssistantWidget />
+      <LoginModal
+        isOpen={isLoginModalOpen}
+        onClose={() => { setIsLoginModalOpen(false); setAuthNotice('') }}
+        onLoginSuccess={handleLoginSuccess}
+        initialNotice={authNotice}
+      />
       {/* Responsive Sidebar */}
       <Sidebar
         currentView={currentView}
@@ -405,14 +521,24 @@ export default function App() {
             <span className="flex items-center gap-2">
               <span>{activeHeader.subtitle}</span>
               <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border bg-gray-50 text-gray-500">
-                <span className={`w-1.5 h-1.5 rounded-full ${dbConnected ? 'bg-green-500' : 'bg-amber-400'}`}></span>
-                {dbConnected ? 'MongoDB Live' : 'Local Mode'}
+                <span className={`w-1.5 h-1.5 rounded-full ${dbConnected && currentUser ? 'bg-green-500' : dbConnected ? 'bg-blue-400' : 'bg-amber-400'}`}></span>
+                {dbConnected && currentUser ? 'Atlas Authenticated' : dbConnected ? 'Backend Ready (Sign In)' : !isApiConfigured() ? 'Local Preview (API Unconfigured)' : 'Local Mode'}
               </span>
             </span>
           }
           onNewCheckClick={currentView !== 'new-check' ? () => setCurrentView('new-check') : null}
           onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
+          onNotificationsClick={() => setCurrentView('monitoring')}
+          currentUser={currentUser}
+          onOpenLogin={() => setIsLoginModalOpen(true)}
+          onLogout={handleLogout}
         />
+
+        {!isApiConfigured() && (
+          <div className="mx-3 sm:mx-6 lg:mx-8 mt-3 px-3.5 py-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-center justify-between gap-2">
+            <span>{API_UNCONFIGURED_MESSAGE} Running in local preview fallback mode.</span>
+          </div>
+        )}
 
         {/* Main Content View Container */}
         <main className="p-3 sm:p-5 md:p-6 lg:p-8 flex-1 overflow-y-auto pb-20 lg:pb-8 w-full min-w-0">
@@ -421,11 +547,13 @@ export default function App() {
               checks={checks}
               onNavigate={setCurrentView}
               onSelectCheck={handleSelectCheckWithFindings}
+              dbConnected={dbConnected && Boolean(currentUser)}
+              monitoringStats={monitoringStats}
             />
           )}
 
           {currentView === 'monitoring' && (
-            <MonitoringView />
+            <MonitoringView brandProfiles={brandProfiles} />
           )}
 
           {currentView === 'new-check' && (
@@ -438,6 +566,7 @@ export default function App() {
 
           {currentView === 'findings' && (
             <FindingsView
+              key={`${selectedCheck?._id || selectedCheck?.id || 'default'}_${findings?.[0]?._id || findings?.[0]?.id || findings?.length || 0}`}
               currentCheck={selectedCheck}
               findings={findings}
               onSendToReviewQueue={() => setCurrentView('review-queue')}
@@ -460,19 +589,20 @@ export default function App() {
             <ReviewQueueView
               queueItems={reviewQueue}
               onReviewDecision={handleReviewDecision}
+              currentUser={currentUser}
             />
           )}
 
           {currentView === 'reports' && (
-            <ReportsView />
+            <ReportsView checks={checks} />
           )}
 
           {currentView === 'settings' && (
-            <SettingsView />
+            <SettingsView currentUser={currentUser} />
           )}
 
           {currentView === 'integrations' && (
-            <IntegrationsView />
+            <IntegrationsView brandProfiles={brandProfiles} currentUser={currentUser} />
           )}
 
           {currentView === 'history' && (
@@ -558,7 +688,9 @@ export default function App() {
           >
             <Search className="w-4 h-4" />
             <span>Findings</span>
-            <span className="absolute top-0.5 right-2 w-1.5 h-1.5 rounded-full bg-red-500"></span>
+            {findings.some((f) => f.severityType === 'critical' || f.severityType === 'warning') && (
+              <span className="absolute top-0.5 right-2 w-1.5 h-1.5 rounded-full bg-red-500"></span>
+            )}
           </button>
 
           <button

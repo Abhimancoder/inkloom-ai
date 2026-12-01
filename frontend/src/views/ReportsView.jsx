@@ -15,30 +15,43 @@ import {
 } from 'lucide-react'
 import { getReportsSummary, getContentChecks, getVisualAnalyticsCharts } from '../services/api'
 
-export default function ReportsView() {
+export default function ReportsView({ checks: propChecks = [] }) {
   const [reportData, setReportData] = useState(null)
   const [visualCharts, setVisualCharts] = useState(null)
-  const [checks, setChecks] = useState([])
-  const [selectedCheckId, setSelectedCheckId] = useState('')
-  const [selectedCheck, setSelectedCheck] = useState(null)
+  const [checks, setChecks] = useState(propChecks)
+  const [selectedCheckId, setSelectedCheckId] = useState(propChecks[0]?._id || propChecks[0]?.id || '')
+  const [selectedCheck, setSelectedCheck] = useState(propChecks[0] || null)
+  const [loadNotice, setLoadNotice] = useState('')
   const [viewTab, setViewTab] = useState('executive') // 'executive' | 'visual_analytics'
 
   useEffect(() => {
+    let mounted = true
     async function loadData() {
-      const summary = await getReportsSummary()
-      if (summary) setReportData(summary)
-
-      const charts = await getVisualAnalyticsCharts()
-      if (charts) setVisualCharts(charts)
-
-      const checkList = await getContentChecks()
-      if (checkList && checkList.length > 0) {
-        setChecks(checkList)
-        setSelectedCheckId(checkList[0]._id || checkList[0].id)
-        setSelectedCheck(checkList[0])
+      setLoadNotice('')
+      try {
+        const [summary, charts, checkList] = await Promise.all([
+          getReportsSummary().catch(() => null),
+          getVisualAnalyticsCharts().catch(() => null),
+          getContentChecks().catch(() => null)
+        ])
+        if (!mounted) return
+        if (summary) setReportData(summary)
+        if (charts) setVisualCharts(charts)
+        if (checkList && checkList.length > 0) {
+          setChecks(checkList)
+          setSelectedCheckId(checkList[0]._id || checkList[0].id)
+          setSelectedCheck(checkList[0])
+        } else if (!summary) {
+          setLoadNotice('Connect and sign in to the backend to load live MongoDB report aggregations and Matplotlib charts.')
+        }
+      } catch (err) {
+        if (mounted) {
+          setLoadNotice(err?.friendlyMessage || err?.message || 'Report service unavailable.')
+        }
       }
     }
-    loadData()
+    void loadData()
+    return () => { mounted = false }
   }, [])
 
   const handleSelectCheck = (id) => {
@@ -122,39 +135,47 @@ export default function ReportsView() {
         </button>
       </div>
 
+      {loadNotice && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold">
+          {loadNotice}
+        </div>
+      )}
+
       {/* 3 Top Metric Cards (1 col on phone, 3 col on tablet/pc) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-5">
         <div className="bg-white rounded-xl p-4 sm:p-5 border border-gray-100 shadow-xs">
           <p className="text-[10px] sm:text-xs font-semibold text-gray-500 uppercase tracking-wider">Overall Compliance</p>
           <div className="flex items-baseline gap-2 mt-0.5 sm:mt-1">
             <span className="text-2xl sm:text-3xl font-extrabold text-[#2E7D32]">
-              {reportData?.summary?.complianceRate || 96}%
+              {reportData?.summary ? `${reportData.summary.complianceRate}%` : '—'}
             </span>
-            <span className="text-xs font-semibold text-green-700">Audit-Ready</span>
+            <span className="text-xs font-semibold text-green-700">{reportData?.summary ? 'Database Verified' : 'Offline Preview'}</span>
           </div>
-          <span className="text-[10px] sm:text-[11px] text-gray-400 mt-0.5 block">Across all tested promotional copy</span>
+          <span className="text-[10px] sm:text-[11px] text-gray-400 mt-0.5 block">Approval rate across recorded audits</span>
         </div>
 
         <div className="bg-white rounded-xl p-4 sm:p-5 border border-gray-100 shadow-xs">
           <p className="text-[10px] sm:text-xs font-semibold text-gray-500 uppercase tracking-wider">Audits Evaluated</p>
           <div className="flex items-baseline gap-2 mt-0.5 sm:mt-1">
             <span className="text-2xl sm:text-3xl font-extrabold text-[#142B4A]">
-              {reportData?.summary?.totalAudits || checks.length || 3}
+              {reportData?.summary?.totalAudits ?? checks.length}
             </span>
             <span className="text-xs text-gray-400">Campaign Drafts</span>
           </div>
           <span className="text-[10px] sm:text-[11px] text-gray-400 mt-0.5 block">
-            {reportData?.summary?.approvedCount || 2} Passed · {reportData?.summary?.pendingCount || 1} Action
+            {reportData?.summary?.approvedCount ?? checks.filter((c) => c.status === 'Approved').length} Approved · {reportData?.summary?.pendingCount ?? checks.filter((c) => c.status !== 'Approved').length} Pending/Flagged
           </span>
         </div>
 
         <div className="bg-white rounded-xl p-4 sm:p-5 border border-gray-100 shadow-xs">
-          <p className="text-[10px] sm:text-xs font-semibold text-gray-500 uppercase tracking-wider">Recurring Risk Areas</p>
+          <p className="text-[10px] sm:text-xs font-semibold text-gray-500 uppercase tracking-wider">Recorded Findings</p>
           <div className="flex items-baseline gap-2 mt-0.5 sm:mt-1">
-            <span className="text-2xl sm:text-3xl font-extrabold text-[#C62828]">4</span>
-            <span className="text-xs text-gray-400">Tracked Categories</span>
+            <span className="text-2xl sm:text-3xl font-extrabold text-[#C62828]">
+              {reportData?.findingsBreakdown?.total ?? '—'}
+            </span>
+            <span className="text-xs text-gray-400">Tracked Findings</span>
           </div>
-          <span className="text-[10px] sm:text-[11px] text-gray-400 mt-0.5 block">Superlatives, Claims, Colors, Readability</span>
+          <span className="text-[10px] sm:text-[11px] text-gray-400 mt-0.5 block">Critical, warning, and passed checks</span>
         </div>
       </div>
 
@@ -430,13 +451,7 @@ export default function ReportsView() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {(visualCharts?.channelMetrics || [
-                    { channel: 'Email Marketing', audits: 142, approved: 131, compliance_rate: 92.3, risk_level: 'MODERATE' },
-                    { channel: 'Social Media / LinkedIn', audits: 286, approved: 277, compliance_rate: 96.9, risk_level: 'LOW' },
-                    { channel: 'Landing Pages', audits: 94, approved: 82, compliance_rate: 87.2, risk_level: 'ELEVATED' },
-                    { channel: 'Display Ad Copy', audits: 110, approved: 97, compliance_rate: 88.2, risk_level: 'ELEVATED' },
-                    { channel: 'Press Releases', audits: 48, approved: 48, compliance_rate: 100.0, risk_level: 'LOW' }
-                  ]).map((row, i) => (
+                  {(visualCharts?.channelMetrics || []).map((row, i) => (
                     <tr key={i} className="hover:bg-gray-50/50 transition-colors">
                       <td className="py-3 px-3 font-bold text-gray-800">{row.channel}</td>
                       <td className="py-3 px-3 font-mono text-gray-600">{row.audits} drafts</td>
@@ -459,6 +474,13 @@ export default function ReportsView() {
                       </td>
                     </tr>
                   ))}
+                  {(!visualCharts?.channelMetrics || visualCharts.channelMetrics.length === 0) && (
+                    <tr>
+                      <td colSpan={5} className="py-6 px-3 text-center text-xs text-gray-400">
+                        Python Pandas analytics service is currently offline or unconfigured.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

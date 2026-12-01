@@ -9,19 +9,17 @@ import {
   AlertTriangle,
   MessageSquare,
   Webhook,
-  Send,
   CheckCircle2
 } from 'lucide-react'
 
 export default function ReviewQueueView({
   queueItems,
-  onReviewDecision
+  onReviewDecision,
+  currentUser
 }) {
-  const [items, setItems] = useState(queueItems)
   const [comments, setComments] = useState({})
-  const [reviewerRole, setReviewerRole] = useState('Brand Team')
-  const [reviewerName, setReviewerName] = useState('Abhiman (Team Lead)')
-  const [webhookAlert, setWebhookAlert] = useState('')
+  const [webhookNotice, setWebhookNotice] = useState(null)
+  const [actionError, setActionError] = useState('')
   const [isProcessing, setIsProcessing] = useState({})
 
   const handleCommentChange = (id, text) => {
@@ -29,44 +27,42 @@ export default function ReviewQueueView({
   }
 
   const handleAction = async (id, decision) => {
-    if (isProcessing[id]) return // Prevent repeated double-clicks
+    if (isProcessing[id]) return
     setIsProcessing((prev) => ({ ...prev, [id]: true }))
+    setActionError('')
+    setWebhookNotice(null)
 
     const comment = comments[id] || ''
-    const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-
-    setItems((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              status: decision,
-              decisionTime: timestamp,
-              reviewerName,
-              reviewerRole,
-              reviewerNotes: comment || `Marked as ${decision}`
-            }
-          : item
-      )
-    )
-
-    // Trigger webhook banner upon approval
-    if (decision === 'Approved') {
-      setWebhookAlert(
-        '🚀 Human Approval Verified! Webhooks automatically dispatched to Slack Alert, HubSpot CMS (Draft), and WordPress (Draft).'
-      )
-      setTimeout(() => setWebhookAlert(''), 6000)
-    }
-
     try {
-      await onReviewDecision(id, decision, comment, reviewerRole, reviewerName)
+      const result = await onReviewDecision(id, decision, comment)
+      if (decision === 'Approved') {
+        if (result?.persisted && result?.webhookResults?.dispatched) {
+          const delivered = (result.webhookResults.results || []).filter((r) => r.status === 'Delivered').length
+          const simulated = (result.webhookResults.results || []).filter((r) => r.status === 'Simulated').length
+          const failed = (result.webhookResults.results || []).filter((r) => r.status === 'Failed').length
+          setWebhookNotice({
+            type: failed > 0 ? 'warning' : 'success',
+            title: 'Decision Persisted & Integration Pipeline Evaluated',
+            text: `Delivery summary — Delivered: ${delivered}, Simulated: ${simulated}, Failed: ${failed}.`
+          })
+        } else {
+          setWebhookNotice({
+            type: 'warning',
+            title: 'Approved in Local Preview Only (Webhooks Not Dispatched)',
+            text: 'Backend authentication and database connection are required to persist approvals and trigger external integrations.'
+          })
+        }
+        setTimeout(() => setWebhookNotice(null), 6000)
+      }
+    } catch (err) {
+      setActionError(err?.response?.data?.error || err?.friendlyMessage || err?.message || 'Review decision failed.')
     } finally {
       setIsProcessing((prev) => ({ ...prev, [id]: false }))
     }
   }
 
-  const pendingItems = items.filter((i) => i.status === 'Pending Decision')
-  const completedItems = items.filter((i) => i.status !== 'Pending Decision')
+  const pendingItems = queueItems.filter((i) => i.status === 'Pending Decision')
+  const completedItems = queueItems.filter((i) => i.status !== 'Pending Decision')
 
   return (
     <div className="max-w-5xl mx-auto space-y-4 sm:space-y-6 w-full min-w-0">
@@ -84,47 +80,42 @@ export default function ReviewQueueView({
         </span>
       </div>
 
-      {/* Reviewer Persona Bar (Slide 3 & 5) */}
+      {/* Server-Verified Reviewer Identity Bar */}
       <div className="bg-white rounded-xl p-3 sm:p-4 border border-gray-100 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="text-[10px] sm:text-xs font-bold text-gray-400 uppercase tracking-wider shrink-0">
-            Signing Off As:
+            Authenticated Sign-Off Identity:
           </span>
-          <div className="flex flex-wrap gap-1.5">
-            {['Brand Team', 'Legal Team', 'Compliance Officer', 'Marketing Team'].map((role) => (
-              <button
-                key={role}
-                type="button"
-                onClick={() => setReviewerRole(role)}
-                className={`px-2.5 sm:px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                  reviewerRole === role
-                    ? 'bg-[#142B4A] text-white shadow-xs'
-                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                }`}
-              >
-                {role}
-              </button>
-            ))}
-          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-[#142B4A] text-white font-semibold">
+            {currentUser?.role || 'Unauthenticated Preview'}
+          </span>
+          <span className="text-gray-600 font-medium">
+            {currentUser?.name || 'Sign in to authorize persistent approvals'}
+          </span>
         </div>
-        <div className="flex items-center gap-2 text-xs w-full md:w-auto">
-          <span className="text-gray-400 shrink-0">Reviewer:</span>
-          <input
-            type="text"
-            value={reviewerName}
-            onChange={(e) => setReviewerName(e.target.value)}
-            className="w-full md:w-auto px-2.5 py-1 border border-gray-200 rounded text-xs font-medium text-gray-700 focus:outline-none focus:border-[#142B4A]"
-          />
-        </div>
+        <span className="text-[11px] text-gray-400">
+          Role &amp; brand permissions enforced strictly server-side
+        </span>
       </div>
 
-      {/* Webhook Dispatch Live Notification */}
-      {webhookAlert && (
-        <div className="p-4 rounded-xl bg-green-50 border border-green-200 text-[#2E7D32] flex items-center gap-3 animate-in fade-in zoom-in-95 duration-150 shadow-xs">
+      {actionError && (
+        <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-[#C62828] flex items-center gap-3 text-xs font-semibold">
+          <AlertOctagon className="w-5 h-5 shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {/* Webhook Dispatch Verification Notification */}
+      {webhookNotice && (
+        <div className={`p-4 rounded-xl border flex items-center gap-3 shadow-xs ${
+          webhookNotice.type === 'success'
+            ? 'bg-green-50 border-green-200 text-[#2E7D32]'
+            : 'bg-amber-50 border-amber-200 text-[#B7791F]'
+        }`}>
           <CheckCircle2 className="w-5 h-5 shrink-0" />
           <div className="text-xs font-semibold">
-            <span className="block font-bold text-sm">Automated Connectors Dispatched</span>
-            {webhookAlert}
+            <span className="block font-bold text-sm">{webhookNotice.title}</span>
+            {webhookNotice.text}
           </div>
         </div>
       )}

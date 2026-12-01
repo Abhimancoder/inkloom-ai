@@ -1,16 +1,23 @@
-import { Bell, Menu, PlusCircle, ShieldCheck } from 'lucide-react'
+import { Bell, LogIn, LogOut, Menu, PlusCircle, ShieldCheck } from 'lucide-react'
 
 export default function Header({
   title,
   subtitle,
   onNewCheckClick,
-  onToggleSidebar
+  onToggleSidebar,
+  onNotificationsClick,
+  currentUser,
+  onOpenLogin,
+  onLogout
 }) {
+  const displayName = currentUser?.name || 'Guest Preview'
+  const displayRole = currentUser?.role || 'Read-Only Local'
+  const initial = displayName.charAt(0).toUpperCase()
+
   return (
     <header className="bg-white border-b border-gray-200 px-3 sm:px-6 lg:px-8 py-2.5 sm:py-3.5 flex items-center justify-between sticky top-0 z-30 shadow-xs">
       {/* Left: Mobile Hamburger & Title */}
       <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-        {/* Mobile/Tablet Hamburger Menu Button */}
         <button
           onClick={onToggleSidebar}
           aria-label="Toggle navigation menu"
@@ -19,7 +26,6 @@ export default function Header({
           <Menu className="w-5 h-5" />
         </button>
 
-        {/* Small Logo for Mobile Top Bar */}
         <div className="w-7 h-7 rounded-md bg-[#142B4A] text-white flex items-center justify-center font-bold text-xs shrink-0 sm:hidden">
           <ShieldCheck className="w-4 h-4 text-emerald-400" />
         </div>
@@ -37,8 +43,7 @@ export default function Header({
       </div>
 
       {/* Right Controls */}
-      <div className="flex items-center gap-2 sm:gap-4 shrink-0">
-        {/* Action Button: Responsive icon on mobile, full label on sm+ */}
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         {onNewCheckClick && (
           <button
             onClick={onNewCheckClick}
@@ -51,26 +56,49 @@ export default function Header({
           </button>
         )}
 
-        {/* Notification Bell */}
         <div className="relative">
           <button
+            type="button"
+            onClick={onNotificationsClick}
+            aria-label="View monitoring alerts"
             className="p-1.5 sm:p-2 text-gray-500 hover:text-[#142B4A] hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
-            title="Notifications"
+            title="View monitoring & alerts"
           >
             <Bell className="w-4 sm:w-5 h-4 sm:h-5" />
-            <span className="absolute top-1 sm:top-1.5 right-1 sm:right-1.5 w-2 h-2 bg-[#C62828] rounded-full ring-2 ring-white"></span>
           </button>
         </div>
 
-        {/* User Profile Avatar */}
+        {/* Auth Profile / Sign In & Sign Out */}
         <div className="flex items-center gap-2 sm:gap-2.5 pl-2 sm:pl-3 border-l border-gray-200">
           <div className="w-7 sm:w-8 h-7 sm:h-8 rounded-full bg-[#142B4A] text-white flex items-center justify-center font-bold text-xs shadow-xs">
-            A
+            {initial}
           </div>
           <div className="text-left hidden md:block">
-            <span className="text-xs font-semibold text-[#202833] block leading-tight">Abhiman</span>
-            <span className="text-[10px] text-gray-400 block">Lead</span>
+            <span className="text-xs font-semibold text-[#202833] block leading-tight">{displayName}</span>
+            <span className="text-[10px] text-gray-400 block">{displayRole}</span>
           </div>
+
+          {currentUser ? (
+            <button
+              type="button"
+              onClick={onLogout}
+              title="Sign out"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 text-xs font-semibold text-gray-600 hover:text-[#C62828] hover:border-red-200 hover:bg-red-50 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenLogin}
+              title="Sign in"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#176B59] hover:bg-[#125345] text-white text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign In</span>
+            </button>
+          )}
         </div>
       </div>
     </header>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import {
   AlertOctagon,
   AlertTriangle,
@@ -15,15 +15,12 @@ import {
   Layers,
   FileSpreadsheet,
   Palette,
-  Eye,
   ShieldAlert,
-  ShieldCheck,
   SunMedium,
   BookmarkCheck,
-  RotateCcw,
   X
 } from 'lucide-react'
-import { generateRagRewrite } from '../services/api'
+import { generateRagRewrite, fetchCheckAssetBlob } from '../services/api'
 
 export default function FindingsView({
   currentCheck,
@@ -50,33 +47,38 @@ export default function FindingsView({
   const [ragResult, setRagResult] = useState(null)
   const [activeFindingForRewrite, setActiveFindingForRewrite] = useState(null)
 
-  // Sync localFindings and draft text when parent sends new data
-  useEffect(() => {
-    if (findings) {
-      setLocalFindings(findings)
-      setAcceptedCount(0)
-    }
-  }, [findings])
+  // Authenticated Blob preview for restricted visual check assets (no unauthenticated static /uploads)
+  const [assetPreviewUrl, setAssetPreviewUrl] = useState('')
 
   useEffect(() => {
-    if (currentCheck?.draftText) {
-      setActiveDraft(currentCheck.draftText)
+    let active = true
+    let objectUrl = ''
+
+    async function loadAssetPreview() {
+      if (!currentCheck?.assetUrl) {
+        return
+      }
+      try {
+        const blob = await fetchCheckAssetBlob(currentCheck.assetUrl)
+        if (!active || !blob) return
+        objectUrl = URL.createObjectURL(blob)
+        setAssetPreviewUrl(objectUrl)
+      } catch {
+        // Fallback placeholder handles missing or ephemeral disk assets cleanly
+      }
     }
-  }, [currentCheck?.id, currentCheck?._id])
+
+    void loadAssetPreview()
+    return () => {
+      active = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [currentCheck?.assetUrl])
 
   // Compute live summary counts
   const criticalCount = localFindings.filter((f) => f.severityType === 'critical').length
   const warningCount = localFindings.filter((f) => f.severityType === 'warning').length
   const passedCount = localFindings.filter((f) => f.severityType === 'passed').length
-
-  const visualFindings = localFindings.filter(
-    (f) =>
-      f.findingType === 'visual' ||
-      f.category?.includes('Palette') ||
-      f.category?.includes('Contrast') ||
-      f.category?.includes('Logo')
-  )
-  const textFindings = localFindings.filter((f) => !visualFindings.includes(f))
 
   const hasVisualAsset = Boolean(
     currentCheck?.assetUrl ||
@@ -482,6 +484,17 @@ export default function FindingsView({
             ></textarea>
           </div>
 
+          {/* Visual Offline Warning Banner (Honest Reporting) */}
+          {currentCheck?.visualAuditNotice && (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-[#B7791F] shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block">Visual Asset Audit Unavailable Offline</span>
+                <span>{currentCheck.visualAuditNotice}</span>
+              </div>
+            </div>
+          )}
+
           {/* Visual Asset Overview Card */}
           {hasVisualAsset && (
             <div className="bg-white rounded-xl border border-gray-100 shadow-xs p-4 sm:p-6 space-y-4">
@@ -503,21 +516,18 @@ export default function FindingsView({
                     Audited Graphic:
                   </p>
                   <div className="relative rounded-lg overflow-hidden border border-gray-200 bg-gray-50 flex items-center justify-center max-h-48">
-                    {currentCheck?.assetUrl ? (
+                    {assetPreviewUrl ? (
                       <img
-                        src={`http://localhost:5000${currentCheck.assetUrl}`}
+                        src={assetPreviewUrl}
                         alt="Audited Visual"
                         className="w-full h-44 object-contain"
-                        onError={(e) => {
-                          e.target.style.display = 'none'
-                          if (e.target.nextSibling) e.target.nextSibling.style.display = 'flex'
-                        }}
                       />
-                    ) : null}
-                    <div className="w-full h-32 flex flex-col items-center justify-center text-gray-400 text-xs gap-1">
-                      <Palette className="w-6 h-6 text-[#176B59]" />
-                      <span>Graphic Analyzed</span>
-                    </div>
+                    ) : (
+                      <div className="w-full h-32 flex flex-col items-center justify-center text-gray-400 text-xs gap-1 px-3 text-center">
+                        <Palette className="w-6 h-6 text-[#176B59]" />
+                        <span>{currentCheck?.assetOriginalName || 'Visual Asset Recorded'}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -525,55 +535,60 @@ export default function FindingsView({
                   <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
                     Dominant Extracted HEX Swatches &amp; Brand Alignment:
                   </p>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-3">
-                    {(currentCheck?.assetColorPalette?.length > 0
-                      ? currentCheck.assetColorPalette
-                      : [
-                          { hex: '#142B4A', proportion: 38, isApproved: true },
-                          { hex: '#EDEFF4', proportion: 51, isApproved: true },
-                          { hex: '#006D5A', proportion: 6, isApproved: true }
-                        ]
-                    ).slice(0, 6).map((color, idx) => (
-                      <div
-                        key={idx}
-                        className="p-2 sm:p-2.5 rounded-lg border border-gray-100 bg-[#F5F7FA] flex items-center gap-2.5"
-                      >
+                  {currentCheck?.assetColorPalette?.length > 0 ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-3">
+                      {currentCheck.assetColorPalette.slice(0, 6).map((color, idx) => (
                         <div
-                          className="w-8 h-8 rounded-md shadow-2xs border border-black/10 shrink-0"
-                          style={{ backgroundColor: color.hex }}
-                        ></div>
-                        <div className="min-w-0 text-left">
-                          <p className="font-mono text-xs font-bold text-[#142B4A] truncate">
-                            {color.hex}
-                          </p>
-                          <span className="text-[10px] text-gray-500 block">
-                            {color.proportion}% surface · {color.isApproved ? 'Approved' : 'Unapproved'}
-                          </span>
+                          key={idx}
+                          className="p-2 sm:p-2.5 rounded-lg border border-gray-100 bg-[#F5F7FA] flex items-center gap-2.5"
+                        >
+                          <div
+                            className="w-8 h-8 rounded-md shadow-2xs border border-black/10 shrink-0"
+                            style={{ backgroundColor: color.hex }}
+                          ></div>
+                          <div className="min-w-0 text-left">
+                            <p className="font-mono text-xs font-bold text-[#142B4A] truncate">
+                              {color.hex}
+                            </p>
+                            <span className="text-[10px] text-gray-500 block">
+                              {color.proportion}% surface · {color.isApproved ? 'Approved' : 'Unapproved'}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                    ))}
-                  </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                      Palette extraction unavailable for this asset. No synthetic colors were assumed; inspect brand color compliance manually.
+                    </div>
+                  )}
 
-                  <div className="mt-3 p-3 rounded-lg bg-gray-50 border border-gray-100 flex items-center justify-between text-xs">
-                    <span className="text-gray-600 font-medium flex items-center gap-1.5">
-                      <SunMedium className="w-4 h-4 text-[#176B59]" />
-                      Primary Contrast Ratio:
-                    </span>
-                    <span className="font-mono font-bold text-[#142B4A]">
-                      {currentCheck?.assetContrastRatio ? `${currentCheck.assetContrastRatio}:1` : '13.56:1'}
-                      <span className="ml-2 font-sans font-semibold text-[#2E7D32] bg-green-50 px-2 py-0.5 rounded-full border border-green-200 text-[10px]">
-                        Passes WCAG AA (Target: 4.5:1)
+                  {currentCheck?.assetContrastRatio ? (
+                    <div className="mt-3 p-3 rounded-lg bg-gray-50 border border-gray-100 flex items-center justify-between text-xs">
+                      <span className="text-gray-600 font-medium flex items-center gap-1.5">
+                        <SunMedium className="w-4 h-4 text-[#176B59]" />
+                        Measured Swatch Contrast Ratio:
                       </span>
-                    </span>
-                  </div>
+                      <span className="font-mono font-bold text-[#142B4A]">
+                        {currentCheck.assetContrastRatio}:1
+                        <span className={`ml-2 font-sans font-semibold px-2 py-0.5 rounded-full border text-[10px] ${
+                          currentCheck.assetContrastPass
+                            ? 'text-[#2E7D32] bg-green-50 border-green-200'
+                            : 'text-[#B7791F] bg-amber-50 border-amber-200'
+                        }`}>
+                          {currentCheck.assetContrastPass ? 'Passes WCAG AA (>= 4.5:1)' : 'Below WCAG AA Threshold'}
+                        </span>
+                      </span>
+                    </div>
+                  ) : null}
 
-                  <div className="p-3 rounded-lg bg-gray-50 border border-gray-100 flex items-center justify-between text-xs">
-                    <span className="text-gray-600 font-medium flex items-center gap-1.5">
-                      <ShieldCheck className="w-4 h-4 text-[#176B59]" />
-                      Clear Space &amp; Margin Rule:
+                  <div className="p-3 rounded-lg bg-amber-50/60 border border-amber-200 flex items-center justify-between text-xs">
+                    <span className="text-gray-700 font-medium flex items-center gap-1.5">
+                      <ShieldAlert className="w-4 h-4 text-[#B7791F]" />
+                      Clear Space &amp; Margin Inspection:
                     </span>
-                    <span className="text-[#2E7D32] font-semibold text-[11px]">
-                      Compliant (0.5x minimum spacing verified)
+                    <span className="text-[#B7791F] font-semibold text-[11px]">
+                      Needs Manual Review (Honest Audit Policy)
                     </span>
                   </div>
                 </div>
@@ -975,15 +990,24 @@ export default function FindingsView({
 
                   <div>
                     <span className="font-semibold text-[#176B59] uppercase tracking-wider block mb-1 flex items-center justify-between">
-                      <span>AI Suggested Contextual Alternative:</span>
-                      <span className="text-[10px] bg-green-100 text-[#2E7D32] px-2 py-0.5 rounded-full font-bold">
-                        Full Contextual Replacement
+                      <span>{ragResult.isLlmGenerated ? 'Live AI RAG Suggested Alternative:' : 'Rule-Based Fallback Alternative:'}</span>
+                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                        ragResult.isLlmGenerated
+                          ? 'bg-green-100 text-[#2E7D32]'
+                          : 'bg-amber-100 text-[#B7791F]'
+                      }`}>
+                        {ragResult.isLlmGenerated ? 'Groq LLM Grounded' : (ragResult.generationMode || 'Fallback')}
                       </span>
                     </span>
                     <div className="p-3.5 rounded-lg bg-green-50/80 border border-green-200 text-sm font-medium text-[#142B4A] leading-relaxed">
                       {ragResult.suggestedAlternative}
                     </div>
                   </div>
+                  {ragResult.sourceNotice && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                      {ragResult.sourceNotice}
+                    </p>
+                  )}
                 </div>
 
                 {/* Preserved Factual Constraints */}

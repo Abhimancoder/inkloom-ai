@@ -1,151 +1,289 @@
 import axios from 'axios'
+import { API_UNCONFIGURED_MESSAGE, getApiBaseUrl } from './config.js'
+import {
+  getAccessToken,
+  getCsrfToken,
+  setAuthSession,
+  clearAuthSession,
+  notifyAuthExpired
+} from './authSession.js'
 
-// API Base URL (defaults to local Express backend)
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api'
+// ================================================================
+// INKLOOM CENTRALIZED API CLIENT (AUTH + COOKIE REFRESH INTERCEPTORS)
+// ================================================================
 
-const client = axios.create({
-  baseURL: API_BASE_URL,
+const baseURL = getApiBaseUrl()
+
+export const apiClient = axios.create({
+  baseURL: baseURL || undefined,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json'
   },
-  timeout: 8000
+  timeout: 10000
 })
 
-// ================================================================
-// INKLOOM API SERVICE (AXIOS CLIENT)
-// ================================================================
+let refreshInFlight = null
 
-// 1. Health & Status
-export const checkBackendHealth = async () => {
+// Attach short-lived Bearer token & anti-CSRF header on outgoing requests
+apiClient.interceptors.request.use((config) => {
+  if (!getApiBaseUrl()) {
+    const err = new Error(API_UNCONFIGURED_MESSAGE)
+    err.code = 'ERR_API_UNCONFIGURED'
+    return Promise.reject(err)
+  }
+
+  config.baseURL = getApiBaseUrl()
+  config.withCredentials = true
+  config.headers = config.headers || {}
+  const token = getAccessToken()
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`
+  }
+  const csrf = getCsrfToken()
+  if (csrf && (config.url?.includes('/auth/refresh') || config.url?.includes('/auth/logout'))) {
+    config.headers['X-CSRF-Token'] = csrf
+  }
+  return config
+})
+
+// Single-flight 401 token refresh using HttpOnly refresh cookie + X-CSRF-Token header
+apiClient.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const originalRequest = error?.config
+    const status = error?.response?.status
+    const url = originalRequest?.url || ''
+
+    const isAuthRoute = url.includes('/auth/login') || url.includes('/auth/refresh')
+
+    if (status === 401 && originalRequest && !originalRequest._retry && !isAuthRoute) {
+      const csrfToken = getCsrfToken()
+      if (csrfToken) {
+        originalRequest._retry = true
+        try {
+          if (!refreshInFlight) {
+            refreshInFlight = axios
+              .post(
+                `${getApiBaseUrl()}/auth/refresh`,
+                {},
+                {
+                  withCredentials: true,
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRF-Token': csrfToken
+                  },
+                  timeout: 8000
+                }
+              )
+              .finally(() => {
+                refreshInFlight = null
+              })
+          }
+
+          const refreshRes = await refreshInFlight
+          const session = refreshRes?.data?.data
+          if (session?.accessToken) {
+            setAuthSession(session)
+            originalRequest.headers = originalRequest.headers || {}
+            originalRequest.headers.Authorization = `Bearer ${session.accessToken}`
+            return apiClient(originalRequest)
+          }
+        } catch {
+          notifyAuthExpired('Your session has expired. Please sign in again.')
+          return Promise.reject(error)
+        }
+      }
+
+      if (getAccessToken()) {
+        notifyAuthExpired('Authentication expired or rejected. Please sign in again.')
+      }
+    }
+
+    if (status === 403 && !error.friendlyMessage) {
+      error.friendlyMessage =
+        error?.response?.data?.error ||
+        'Access denied: your account role or brand permissions do not permit this action.'
+    }
+
+    return Promise.reject(error)
+  }
+)
+
+function ensureConfigured() {
+  if (!getApiBaseUrl()) {
+    const err = new Error(API_UNCONFIGURED_MESSAGE)
+    err.code = 'ERR_API_UNCONFIGURED'
+    throw err
+  }
+}
+
+// 0. Authentication
+export const loginUser = async ({ email, password }) => {
+  ensureConfigured()
+  const response = await apiClient.post('/auth/login', { email, password })
+  const session = response.data?.data
+  if (session?.accessToken) {
+    setAuthSession(session)
+  }
+  return session
+}
+
+export const logoutUser = async () => {
   try {
-    const response = await client.get('/health')
+    if (getApiBaseUrl() && getAccessToken()) {
+      await apiClient.post('/auth/logout')
+    }
+  } finally {
+    clearAuthSession()
+  }
+}
+
+export const restoreAuthSession = async () => {
+  const csrfToken = getCsrfToken()
+  if (!csrfToken || !getApiBaseUrl()) return null
+
+  try {
+    const refreshRes = await axios.post(
+      `${getApiBaseUrl()}/auth/refresh`,
+      {},
+      {
+        withCredentials: true,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrfToken
+        },
+        timeout: 8000
+      }
+    )
+    const session = refreshRes?.data?.data
+    if (!session?.accessToken) {
+      clearAuthSession()
+      return null
+    }
+    setAuthSession(session)
+
+    const meRes = await apiClient.get('/auth/me')
+    const verifiedUser = meRes?.data?.data?.user || session.user
+    setAuthSession({ ...session, user: verifiedUser })
+    return { ...session, user: verifiedUser }
+  } catch {
+    clearAuthSession()
+    return null
+  }
+}
+
+// 1. Health & Readiness
+export const checkBackendHealth = async () => {
+  if (!getApiBaseUrl()) {
+    return {
+      status: 'unconfigured',
+      ready: false,
+      database: { connected: false, status: 'unconfigured' },
+      error: API_UNCONFIGURED_MESSAGE
+    }
+  }
+  try {
+    const response = await apiClient.get('/health')
     return response.data
   } catch (error) {
-    return { status: 'offline', connected: false, error: error.message }
+    return {
+      status: 'offline',
+      ready: false,
+      database: { connected: false, status: 'offline' },
+      error: error.message
+    }
   }
 }
 
 // 2. Brand Profiles
 export const getBrandProfiles = async () => {
-  try {
-    const response = await client.get('/profiles')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Backend offline, using local profiles cache:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/profiles')
+  return response.data?.data || []
 }
 
 export const createBrandProfile = async (profileData) => {
-  try {
-    const response = await client.post('/profiles', profileData)
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error creating profile:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.post('/profiles', profileData)
+  return response.data?.data
 }
 
 export const updateBrandProfile = async (id, profileData) => {
-  try {
-    const response = await client.put(`/profiles/${id}`, profileData)
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error updating profile:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.put(`/profiles/${id}`, profileData)
+  return response.data?.data
 }
 
 // 3. Content Checks & Audit
 export const getContentChecks = async () => {
-  try {
-    const response = await client.get('/checks')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Backend offline, using local checks cache:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/checks')
+  return response.data?.data || []
 }
 
 export const submitContentCheck = async (checkData) => {
-  try {
-    const isFormData = typeof FormData !== 'undefined' && checkData instanceof FormData
-    const headers = isFormData ? { 'Content-Type': 'multipart/form-data' } : { 'Content-Type': 'application/json' }
-    const response = await client.post('/checks', checkData, { headers })
-    return response.data?.data // Returns { check, findings, mlInsights, visualAnalytics, visualAnalysis }
-  } catch (error) {
-    console.error('[Inkloom API] Error submitting check to backend:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const isFormData = typeof FormData !== 'undefined' && checkData instanceof FormData
+  const headers = isFormData ? { 'Content-Type': 'multipart/form-data' } : { 'Content-Type': 'application/json' }
+  const response = await apiClient.post('/checks', checkData, { headers, timeout: 25000 })
+  return response.data?.data
 }
 
 export const getContentCheckDetail = async (id) => {
-  try {
-    const response = await client.get(`/checks/${id}`)
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error fetching check detail:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.get(`/checks/${id}`)
+  return response.data?.data
+}
+
+export const fetchCheckAssetBlob = async (assetUrlOrCheckId) => {
+  ensureConfigured()
+  const raw = String(assetUrlOrCheckId || '').trim()
+  if (!raw) return null
+  const normalizedPath = raw.startsWith('/api/')
+    ? raw.slice(4)
+    : raw.startsWith('/')
+      ? raw
+      : `/checks/${raw}/asset`
+  const response = await apiClient.get(normalizedPath, { responseType: 'blob' })
+  return response.data
 }
 
 // 4. Human Review Decisions
-export const submitReviewDecision = async ({ checkId, decision, reviewerName, reviewerRole, reviewerNotes }) => {
-  try {
-    const response = await client.post('/reviews', {
-      checkId,
-      decision,
-      reviewerName,
-      reviewerRole,
-      reviewerNotes
-    })
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error submitting review decision:', error.message)
-    throw error
-  }
+export const submitReviewDecision = async ({ checkId, decision, reviewerNotes }) => {
+  ensureConfigured()
+  const response = await apiClient.post('/reviews', {
+    checkId,
+    decision,
+    reviewerNotes
+  })
+  return response.data
 }
 
 export const getReviewDecisions = async () => {
-  try {
-    const response = await client.get('/reviews')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Backend offline, using local reviews cache:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/reviews')
+  return response.data?.data || []
 }
 
-// 5. Approved Copy Library & Contextual RAG Rewriting (Round 3)
+// 5. Approved Copy Library & Contextual RAG Rewriting
 export const getApprovedCopy = async (brandProfileId) => {
-  try {
-    const params = brandProfileId ? { brandProfileId } : {}
-    const response = await client.get('/approved-copy', { params })
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Approved copy fetch offline fallback:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const params = brandProfileId ? { brandProfileId } : {}
+  const response = await apiClient.get('/approved-copy', { params })
+  return response.data?.data || []
 }
 
 export const createApprovedCopy = async (copyData) => {
-  try {
-    const response = await client.post('/approved-copy', copyData)
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error creating approved copy:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.post('/approved-copy', copyData)
+  return response.data?.data
 }
 
 export const deleteApprovedCopy = async (id) => {
-  try {
-    const response = await client.delete(`/approved-copy/${id}`)
-    return response.data
-  } catch (error) {
-    console.error('[Inkloom API] Error deleting approved copy:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.delete(`/approved-copy/${id}`)
+  return response.data
 }
 
 export const generateRagRewrite = async ({
@@ -156,194 +294,114 @@ export const generateRagRewrite = async ({
   userInstruction
 }) => {
   try {
-    const response = await client.post('/rewrites/generate', {
+    ensureConfigured()
+    const response = await apiClient.post('/rewrites/generate', {
       originalSentence,
       brandProfileId,
       matchedRule,
       explanation,
       userInstruction
-    })
+    }, { timeout: 20000 })
     return response.data?.data
   } catch (error) {
-    console.warn('[Inkloom API] Backend RAG offline, returning deterministic suggestion:', error.message)
-    // Intelligent client-side fallback
+    const reason = error?.response?.data?.error || error?.friendlyMessage || error.message
+    // Honest offline deterministic client fallback — explicitly labeled as fallback, never LLM
     return {
-      isAiSuggestion: true,
+      isAiSuggestion: false,
+      isLlmGenerated: false,
+      generationMode: 'client-offline-fallback',
+      fallbackReason: reason,
       originalSentence,
       suggestedAlternative: originalSentence
-        .replace(/best in class solution at cheap rates/i, 'enterprise-grade governance solution at competitive value')
-        .replace(/guaranteed to eliminate 100% of errors/i, 'engineered to significantly reduce review turnaround times by up to 60%')
+        .replace(/best\s+in\s+class\s+solution\s+at\s+cheap\s+rates/i, 'enterprise-grade governance solution at competitive value')
+        .replace(/guaranteed?\s+to\s+eliminate\s+100\s*%\s+of\s+errors/i, 'engineered to significantly reduce review workflow risk')
         .replace(/\bcheap\b/i, 'cost-effective')
-        .replace(/\bbest in class\b/i, 'enterprise-grade'),
+        .replace(/\bbest\s+in\s+class\b/i, 'enterprise-grade'),
       ruleAddressed: matchedRule || 'Brand Guidelines Alignment',
-      explanation: 'Generated using locked enterprise tone rules and approved copy examples.',
-      preservedFacts: ['100%', '60%'],
-      retrievedSources: [
-        {
-          id: 'seed_fallback_01',
-          title: 'Enterprise Platform Value Proposition',
-          channel: 'Email Marketing',
-          snippet: 'TechCorp Solutions delivers an enterprise-grade governance platform engineered for cost-effective operations.',
-          similarityScore: 92,
-          relevanceReason: 'Matched domain terminology in approved library'
-        }
-      ],
-      notice: 'AI Suggestion: Original draft preserved. Choose whether to apply.'
+      explanation: 'Backend RAG service unavailable; deterministic rule-based client substitution applied.',
+      preservedFacts: [],
+      retrievedSources: [],
+      hasRelevantSources: false,
+      sourceNotice: 'Offline mode: approved copy database retrieval unavailable.',
+      notice: `Offline Rule-Based Fallback (${reason}): Original draft preserved.`
     }
   }
 }
 
-// 6. Headless CMS & Collaboration Webhooks (Round 3)
-export const getIntegrations = async () => {
-  try {
-    const response = await client.get('/integrations')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Integrations fetch offline fallback:', error.message)
-    return [
-      {
-        provider: 'slack',
-        displayName: 'Slack Brand Alerts',
-        enabled: true,
-        mode: 'simulation',
-        status: 'Test Mode',
-        targetChannelOrEndpoint: '#brand-governance-alerts',
-        publishAsDraftOnly: true,
-        lastStatusMessage: 'Ready for human approval events'
-      },
-      {
-        provider: 'hubspot',
-        displayName: 'HubSpot Marketing Hub',
-        enabled: true,
-        mode: 'simulation',
-        status: 'Test Mode',
-        targetChannelOrEndpoint: '/crm/v3/objects/marketing_drafts',
-        publishAsDraftOnly: true,
-        lastStatusMessage: 'Syncs approved copy directly as Draft Post'
-      },
-      {
-        provider: 'wordpress',
-        displayName: 'WordPress Headless CMS',
-        enabled: true,
-        mode: 'simulation',
-        status: 'Test Mode',
-        targetChannelOrEndpoint: '/wp-json/wp/v2/posts (status=draft)',
-        publishAsDraftOnly: true,
-        lastStatusMessage: 'Creates draft post awaiting publication editor'
-      }
-    ]
-  }
+// 6. Headless CMS & Collaboration Webhooks
+export const getIntegrations = async (brandProfileId) => {
+  ensureConfigured()
+  const params = brandProfileId !== undefined && brandProfileId !== '' ? { brandProfileId } : {}
+  const response = await apiClient.get('/integrations', { params })
+  return response.data?.data || []
 }
 
 export const updateIntegration = async (provider, updateData) => {
-  try {
-    const response = await client.put(`/integrations/${provider}`, updateData)
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error updating integration:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.put(`/integrations/${provider}`, updateData)
+  return response.data?.data
 }
 
-export const getIntegrationEvents = async () => {
-  try {
-    const response = await client.get('/integrations/events')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Webhook events fetch offline fallback:', error.message)
-    return []
-  }
+export const getIntegrationEvents = async (brandProfileId) => {
+  ensureConfigured()
+  const params = brandProfileId ? { brandProfileId } : {}
+  const response = await apiClient.get('/integrations/events', { params })
+  return response.data?.data || []
 }
 
-// 7. Continuous Channel Monitoring (Slide 4 & 5)
+// 7. Continuous Channel Monitoring
 export const getMonitoringStats = async () => {
-  try {
-    const response = await client.get('/monitoring/stats')
-    return response.data?.data
-  } catch (error) {
-    console.warn('[Inkloom API] Error fetching monitoring stats:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/monitoring/stats')
+  return response.data?.data
 }
 
 export const getMonitoringAssets = async () => {
-  try {
-    const response = await client.get('/monitoring/assets')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Error fetching monitoring assets:', error.message)
-    return []
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/monitoring/assets')
+  return response.data?.data || []
 }
 
 export const getMonitoringActivity = async () => {
-  try {
-    const response = await client.get('/monitoring/activity')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Error fetching monitoring activity:', error.message)
-    return []
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/monitoring/activity')
+  return response.data?.data || []
 }
 
 export const triggerChannelScan = async (scanData) => {
-  try {
-    const response = await client.post('/monitoring/trigger-scan', scanData)
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error triggering channel scan:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.post('/monitoring/trigger-scan', scanData)
+  return response.data?.data
 }
 
-// 8. Governance & Compliance Reports & Matplotlib Charts
+// 8. Governance & Compliance Reports
 export const getReportsSummary = async () => {
-  try {
-    const response = await client.get('/reports/summary')
-    return response.data?.data
-  } catch (error) {
-    console.warn('[Inkloom API] Error fetching reports summary:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/reports/summary')
+  return response.data?.data
 }
 
 export const getReportCertificate = async (checkId) => {
-  try {
-    const response = await client.get(`/reports/${checkId}`)
-    return response.data?.data
-  } catch (error) {
-    console.error('[Inkloom API] Error fetching report certificate:', error.message)
-    throw error
-  }
+  ensureConfigured()
+  const response = await apiClient.get(`/reports/${checkId}`)
+  return response.data?.data
 }
 
 export const getVisualAnalyticsCharts = async () => {
-  try {
-    const response = await client.get('/reports/charts')
-    return response.data?.data
-  } catch (error) {
-    console.warn('[Inkloom API] Error fetching visual analytics charts:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/reports/charts')
+  return response.data?.data
 }
 
-// 9. Proactive Alerts & Activity Stream (Slide 4)
+// 9. Alerts
 export const getAlerts = async () => {
-  try {
-    const response = await client.get('/alerts')
-    return response.data?.data || []
-  } catch (error) {
-    console.warn('[Inkloom API] Error fetching alerts:', error.message)
-    return []
-  }
+  ensureConfigured()
+  const response = await apiClient.get('/alerts')
+  return response.data?.data || []
 }
 
 export const markAlertRead = async (id) => {
-  try {
-    const response = await client.put(`/alerts/${id}/read`)
-    return response.data?.data
-  } catch (error) {
-    console.warn('[Inkloom API] Error marking alert read:', error.message)
-    return null
-  }
+  ensureConfigured()
+  const response = await apiClient.put(`/alerts/${id}/read`)
+  return response.data?.data
 }

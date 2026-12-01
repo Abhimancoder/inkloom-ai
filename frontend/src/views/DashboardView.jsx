@@ -11,12 +11,17 @@ import {
 export default function DashboardView({
   checks,
   onNavigate,
-  onSelectCheck
+  onSelectCheck,
+  dbConnected = false,
+  monitoringStats = null
 }) {
   const totalChecks = checks.length
-  const issuesFound = checks.filter((c) => c.statusType === 'critical').length
+  const issuesFound = checks.filter((c) => c.statusType === 'critical' || c.criticalCount > 0).length
   const pendingReview = checks.filter((c) => c.statusType === 'warning' || c.status === 'Pending Review').length
   const approved = checks.filter((c) => c.statusType === 'passed' || c.status === 'Approved').length
+  const complianceRate = totalChecks > 0 ? Math.round((approved / totalChecks) * 100) : 0
+  const dashOffset = (251.2 * (1 - complianceRate / 100)).toFixed(2)
+  const monitoredAssetsDisplay = monitoringStats?.assetsMonitored ?? '—'
 
   return (
     <div className="space-y-6 sm:space-y-8 max-w-6xl mx-auto w-full min-w-0">
@@ -89,8 +94,10 @@ export default function DashboardView({
         <div className="bg-white rounded-xl p-4 sm:p-5 border border-gray-100 shadow-xs flex items-center justify-between">
           <div>
             <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Assets Monitored</p>
-            <p className="text-2xl sm:text-3xl font-extrabold text-[#142B4A] mt-1">124</p>
-            <span className="text-[11px] text-gray-400 mt-1 block">Live across 4 channels</span>
+            <p className="text-2xl sm:text-3xl font-extrabold text-[#142B4A] mt-1">{monitoredAssetsDisplay}</p>
+            <span className="text-[11px] text-gray-400 mt-1 block">
+              {dbConnected ? 'Synced from database' : 'Connect backend for live count'}
+            </span>
           </div>
           <div className="w-10 sm:w-12 h-10 sm:h-12 rounded-xl bg-emerald-50 text-[#176B59] flex items-center justify-center shrink-0">
             <Sparkles className="w-5 sm:w-6 h-5 sm:h-6" />
@@ -105,8 +112,14 @@ export default function DashboardView({
           <div>
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-xs sm:text-sm font-bold text-[#142B4A] uppercase tracking-wider">Compliance Status</h3>
-              <span className="text-xs px-2 py-0.5 rounded-full bg-green-50 text-[#2E7D32] font-semibold border border-green-200">
-                Healthy
+              <span className={`text-xs px-2 py-0.5 rounded-full font-semibold border ${
+                totalChecks === 0
+                  ? 'bg-gray-50 text-gray-500 border-gray-200'
+                  : complianceRate >= 70
+                    ? 'bg-green-50 text-[#2E7D32] border-green-200'
+                    : 'bg-amber-50 text-[#B7791F] border-amber-200'
+              }`}>
+                {totalChecks === 0 ? 'No Data' : complianceRate >= 70 ? 'Healthy' : 'Needs Review'}
               </span>
             </div>
             <div className="flex flex-col items-center justify-center py-2 sm:py-4">
@@ -118,90 +131,81 @@ export default function DashboardView({
                     stroke="#176B59"
                     strokeWidth="8"
                     strokeDasharray="251.2"
-                    strokeDashoffset="10.05"
+                    strokeDashoffset={dashOffset}
                     strokeLinecap="round"
                     fill="transparent"
                   />
                 </svg>
                 <div className="absolute flex flex-col items-center">
-                  <span className="text-2xl sm:text-3xl font-extrabold text-[#142B4A]">96%</span>
-                  <span className="text-[10px] sm:text-[11px] font-semibold text-gray-400 uppercase tracking-wider">Compliant</span>
+                  <span className="text-2xl sm:text-3xl font-extrabold text-[#142B4A]">{complianceRate}%</span>
+                  <span className="text-[10px] sm:text-[11px] font-semibold text-gray-400 uppercase tracking-wider">Approval Rate</span>
                 </div>
               </div>
             </div>
           </div>
           <div className="pt-4 border-t border-gray-100 grid grid-cols-3 text-center text-xs">
             <div>
-              <p className="font-bold text-[#2E7D32]">98%</p>
-              <p className="text-[10px] text-gray-400">Tone</p>
+              <p className="font-bold text-[#2E7D32]">{approved}</p>
+              <p className="text-[10px] text-gray-400">Approved</p>
             </div>
             <div>
-              <p className="font-bold text-[#176B59]">95%</p>
-              <p className="text-[10px] text-gray-400">Visual</p>
+              <p className="font-bold text-[#B7791F]">{pendingReview}</p>
+              <p className="text-[10px] text-gray-400">Pending</p>
             </div>
             <div>
-              <p className="font-bold text-[#142B4A]">96%</p>
-              <p className="text-[10px] text-gray-400">Claims</p>
+              <p className="font-bold text-[#C62828]">{issuesFound}</p>
+              <p className="text-[10px] text-gray-400">Issues</p>
             </div>
           </div>
         </div>
 
-        {/* Live Governance Activity Stream */}
+        {/* Live Governance Activity Stream derived from real checks */}
         <div className="bg-white rounded-xl p-4 sm:p-6 border border-gray-100 shadow-xs lg:col-span-2 space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-xs sm:text-sm font-bold text-[#142B4A] uppercase tracking-wider flex items-center gap-2">
               <Clock className="w-4 h-4 text-gray-400" />
-              <span>Real-Time Audit Activity Feed</span>
+              <span>Recent Audit Activity</span>
             </h3>
             <span className="text-xs text-[#176B59] font-medium flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
-              Live Feed
+              <span className={`w-2 h-2 rounded-full ${dbConnected ? 'bg-green-500 animate-pulse' : 'bg-amber-400'}`}></span>
+              {dbConnected ? 'Live Database' : 'Local Sample'}
             </span>
           </div>
 
           <div className="space-y-3">
-            {[
-              {
-                time: '2m ago',
-                channel: 'Display Ad (peltz.jpg)',
-                user: 'Agency Lead',
-                event: 'Audit Passed: Color palette and logo safe zone verified (WCAG AA).',
-                status: 'Passed',
-                statusColor: 'text-[#2E7D32] bg-green-50 border-green-200'
-              },
-              {
-                time: '14m ago',
-                channel: 'Email Marketing',
-                user: 'Sarah M.',
-                event: 'Restricted buzzword "cheap rates" flagged with context suggestion.',
-                status: 'Action Required',
-                statusColor: 'text-[#C62828] bg-red-50 border-red-200'
-              },
-              {
-                time: '42m ago',
-                channel: 'Landing Page',
-                user: 'Dev Team',
-                event: 'Unverified claim "guaranteed to eliminate 100% of errors" detected.',
-                status: 'Warning',
-                statusColor: 'text-[#B7791F] bg-amber-50 border-amber-200'
-              }
-            ].map((item, idx) => (
-              <div key={idx} className="p-3 sm:p-3.5 rounded-lg bg-gray-50 border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-gray-800">{item.channel}</span>
-                    <span className="text-gray-400">· {item.user}</span>
+            {checks.slice(0, 3).map((chk, idx) => {
+              const isCritical = chk.statusType === 'critical' || chk.criticalCount > 0
+              const isApproved = chk.status === 'Approved' || chk.statusType === 'passed'
+              const statusColor = isCritical
+                ? 'text-[#C62828] bg-red-50 border-red-200'
+                : isApproved
+                  ? 'text-[#2E7D32] bg-green-50 border-green-200'
+                  : 'text-[#B7791F] bg-amber-50 border-amber-200'
+              const timestampLabel = chk.createdAt || chk.submittedAt
+                ? new Date(chk.createdAt || chk.submittedAt).toLocaleDateString()
+                : 'Recent'
+
+              return (
+                <div key={chk.id || chk._id || idx} className="p-3 sm:p-3.5 rounded-lg bg-gray-50 border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-gray-800">{chk.channel}</span>
+                      <span className="text-gray-400">· {chk.submittedBy}</span>
+                    </div>
+                    <p className="text-gray-600 mt-1">{chk.title}</p>
                   </div>
-                  <p className="text-gray-600 mt-1">{item.event}</p>
+                  <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                    <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${statusColor}`}>
+                      {chk.status}
+                    </span>
+                    <span className="text-gray-400 text-[10px]">{timestampLabel}</span>
+                  </div>
                 </div>
-                <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
-                  <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${item.statusColor}`}>
-                    {item.status}
-                  </span>
-                  <span className="text-gray-400 text-[10px]">{item.time}</span>
-                </div>
-              </div>
-            ))}
+              )
+            })}
+            {checks.length === 0 && (
+              <p className="text-xs text-gray-400 py-4 text-center">No content audit activity recorded yet.</p>
+            )}
           </div>
         </div>
       </div>

@@ -1,23 +1,73 @@
-import axios from 'axios'
+import { apiClient } from './api'
+import { getApiBaseUrl } from './config'
+import { getAccessToken } from './authSession'
 import { getLocalAssistantResponse } from './assistantKnowledge'
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api'
-
+/**
+ * Sends chat messages through the authenticated API client to the backend Groq endpoint,
+ * transparently falling back to assistantKnowledge.js with explicit mode/source labels
+ * whenever the backend or AI provider is unavailable.
+ */
 export async function sendAssistantMessage(messages) {
-  try {
-    const response = await axios.post(`${API_BASE_URL}/assistant/chat`, { messages }, {
-      timeout: 8000,
-      headers: { 'Content-Type': 'application/json' }
-    })
+  const apiBase = getApiBaseUrl()
+  const token = getAccessToken()
 
-    if (response.data?.data?.answer) {
-      return response.data.data.answer
+  if (!apiBase) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    return {
+      answer: getLocalAssistantResponse(messages),
+      mode: 'fallback',
+      source: 'client-offline-fallback',
+      reason: 'Backend URL not configured in production build'
     }
-  } catch (error) {
-    console.info('[Inkloom Assistant] Remote API unavailable, using in-browser knowledge engine:', error.message)
   }
 
-  // Graceful in-browser intelligent fallback
-  await new Promise(resolve => setTimeout(resolve, 300))
-  return getLocalAssistantResponse(messages)
+  if (!token) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    return {
+      answer: getLocalAssistantResponse(messages),
+      mode: 'fallback',
+      source: 'client-offline-fallback',
+      reason: 'Sign in required for live server AI; showing offline guide'
+    }
+  }
+
+  try {
+    const response = await apiClient.post(
+      '/assistant/chat',
+      { messages },
+      { timeout: 18000 }
+    )
+
+    const payload = response.data?.data
+    if (payload?.answer) {
+      return {
+        answer: payload.answer,
+        mode: payload.mode === 'live' ? 'live' : 'fallback',
+        source: payload.source || (payload.mode === 'live' ? 'groq-llm' : 'backend-fallback'),
+        model: payload.model,
+        reason: payload.reason || null
+      }
+    }
+  } catch (error) {
+    const reason =
+      error?.response?.data?.error ||
+      error?.friendlyMessage ||
+      'Backend AI endpoint unreachable'
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    return {
+      answer: getLocalAssistantResponse(messages),
+      mode: 'fallback',
+      source: 'client-offline-fallback',
+      reason
+    }
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  return {
+    answer: getLocalAssistantResponse(messages),
+    mode: 'fallback',
+    source: 'client-offline-fallback',
+    reason: 'Empty response from assistant API'
+  }
 }

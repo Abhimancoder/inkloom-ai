@@ -10,46 +10,63 @@ import {
 } from 'lucide-react'
 import { getMonitoringStats, getMonitoringAssets, triggerChannelScan } from '../services/api'
 
-export default function MonitoringView() {
+export default function MonitoringView({ brandProfiles = [] }) {
   const [stats, setStats] = useState({
-    scansToday: 1252,
-    scansTodayDelta: '+18% vs yesterday',
-    issuesDetected: 27,
-    issuesDetectedDelta: '-32% vs yesterday',
-    approvalRate: 93,
-    complianceScore: 96,
-    assetsMonitored: 124
+    scansToday: 0,
+    auditedScans: 0,
+    issuesDetected: 0,
+    approvalRate: 0,
+    complianceScore: 0,
+    assetsMonitored: 0
   })
   const [assets, setAssets] = useState([])
   const [isScanning, setIsScanning] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const [scanError, setScanError] = useState('')
+  const [selectedBrandId, setSelectedBrandId] = useState(brandProfiles[0]?.id || '')
   const [scanChannel, setScanChannel] = useState('Website Landing Page')
   const [scanAssetName, setScanAssetName] = useState('')
   const [scanUrl, setScanUrl] = useState('')
+  const [scanSnapshot, setScanSnapshot] = useState('')
+
+  const activeBrandId = brandProfiles.some((p) => p.id === selectedBrandId)
+    ? selectedBrandId
+    : (brandProfiles[0]?.id || '')
 
   const loadMonitoringData = async () => {
-    const [nextStats, nextAssets] = await Promise.all([
-      getMonitoringStats(),
-      getMonitoringAssets()
-    ])
-    if (nextStats) setStats(nextStats)
-    if (nextAssets) setAssets(nextAssets)
+    setLoadError('')
+    try {
+      const [nextStats, nextAssets] = await Promise.all([
+        getMonitoringStats(),
+        getMonitoringAssets()
+      ])
+      if (nextStats) setStats(nextStats)
+      if (nextAssets) setAssets(nextAssets)
+    } catch (err) {
+      setLoadError(err?.response?.data?.error || err?.friendlyMessage || err?.message || 'Unable to load live monitoring feeds.')
+    }
   }
 
   useEffect(() => {
     let isCurrent = true
 
-    async function loadInitialData() {
-      const [nextStats, nextAssets] = await Promise.all([
-        getMonitoringStats(),
-        getMonitoringAssets()
-      ])
-
-      if (!isCurrent) return
-      if (nextStats) setStats(nextStats)
-      if (nextAssets) setAssets(nextAssets)
+    async function fetchInitialMonitoring() {
+      try {
+        const [nextStats, nextAssets] = await Promise.all([
+          getMonitoringStats(),
+          getMonitoringAssets()
+        ])
+        if (!isCurrent) return
+        if (nextStats) setStats(nextStats)
+        if (nextAssets) setAssets(nextAssets)
+        setLoadError('')
+      } catch (err) {
+        if (!isCurrent) return
+        setLoadError(err?.response?.data?.error || err?.friendlyMessage || err?.message || 'Unable to load live monitoring feeds.')
+      }
     }
 
-    void loadInitialData()
+    void fetchInitialMonitoring()
     return () => {
       isCurrent = false
     }
@@ -57,25 +74,30 @@ export default function MonitoringView() {
 
   const handleRunScan = async (e) => {
     e.preventDefault()
-    if (!scanAssetName.trim()) return
+    if (!scanAssetName.trim() || isScanning) return
 
     setIsScanning(true)
+    setScanError('')
     try {
+      const selectedProfile = brandProfiles.find((p) => p.id === activeBrandId)
       const newScan = await triggerChannelScan({
         assetName: scanAssetName,
         channel: scanChannel,
-        urlOrIdentifier: scanUrl || 'https://brandproof.ai/campaign',
-        brandProfileName: 'Acme Corp'
+        urlOrIdentifier: scanUrl || '',
+        brandProfileId: activeBrandId || undefined,
+        brandProfileName: selectedProfile?.name || undefined,
+        contentSnapshot: scanSnapshot.trim()
       })
 
       if (newScan) {
         setAssets((prev) => [newScan, ...prev])
         setScanAssetName('')
         setScanUrl('')
-        loadMonitoringData()
+        setScanSnapshot('')
+        void loadMonitoringData()
       }
     } catch (err) {
-      console.warn('Scan trigger error:', err.message)
+      setScanError(err?.response?.data?.error || err?.friendlyMessage || err?.message || 'Channel scan failed.')
     } finally {
       setIsScanning(false)
     }
@@ -107,6 +129,12 @@ export default function MonitoringView() {
         </button>
       </div>
 
+      {(loadError || scanError) && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold">
+          {loadError || scanError}
+        </div>
+      )}
+
       {/* KPI Cards (1-col on mobile, 2-col on tablet, 4-col on desktop) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5">
         <div className="bg-white rounded-xl p-4 sm:p-5 border border-gray-100 shadow-xs flex items-center justify-between">
@@ -134,8 +162,12 @@ export default function MonitoringView() {
         <div className="bg-white rounded-xl p-4 sm:p-5 border border-gray-100 shadow-xs flex items-center justify-between">
           <div>
             <p className="text-[10px] sm:text-xs font-semibold text-[#2E7D32] uppercase tracking-wider">Compliance Score</p>
-            <p className="text-2xl sm:text-3xl font-extrabold text-[#2E7D32] mt-1">{stats.complianceScore}%</p>
-            <span className="text-[10px] sm:text-[11px] text-gray-400 mt-0.5 block">Locked standards match</span>
+            <p className="text-2xl sm:text-3xl font-extrabold text-[#2E7D32] mt-1">
+              {stats.complianceScore !== null && stats.complianceScore !== undefined ? `${stats.complianceScore}%` : '—'}
+            </p>
+            <span className="text-[10px] sm:text-[11px] text-gray-400 mt-0.5 block">
+              {stats.complianceScore !== null && stats.complianceScore !== undefined ? 'Audited scans compliance' : 'No audited scans yet'}
+            </span>
           </div>
           <div className="w-10 sm:w-12 h-10 sm:h-12 rounded-xl bg-green-50 text-[#2E7D32] flex items-center justify-center shrink-0">
             <ShieldCheck className="w-5 sm:w-6 h-5 sm:h-6" />
@@ -154,7 +186,7 @@ export default function MonitoringView() {
         </div>
       </div>
 
-      {/* Real-time ML Drift Detection Banner */}
+      {/* Real-time Monitoring Audit Status Banner */}
       <div className="bg-white rounded-xl p-3.5 sm:p-4 border border-gray-100 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 text-xs">
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg bg-emerald-50 text-[#176B59] flex items-center justify-center shrink-0">
@@ -162,16 +194,16 @@ export default function MonitoringView() {
           </div>
           <div>
             <span className="font-bold text-[#142B4A] block text-xs sm:text-sm">
-              Continuous Machine Learning Drift Detection Active
+              Snapshot-Backed Governance Monitoring
             </span>
             <span className="text-gray-500 text-[10px] sm:text-[11px]">
-              Scikit-learn classification &amp; Pandas moving averages observe voice consistency across 124 live marketing assets.
+              Deterministic brand checks evaluate provided content snapshots ({stats.auditedScans ?? 0} audited of {stats.assetsMonitored ?? 0} logged scans).
             </span>
           </div>
         </div>
         <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
           <span className="px-2.5 py-0.5 sm:py-1 rounded-full bg-emerald-50 text-[#176B59] font-bold border border-emerald-200 text-[10px] sm:text-[11px]">
-            Voice Drift: 0.8% (Negligible)
+            Audited Score: {stats.complianceScore !== null && stats.complianceScore !== undefined ? `${stats.complianceScore}%` : 'Pending Audit'}
           </span>
         </div>
       </div>
@@ -181,7 +213,24 @@ export default function MonitoringView() {
         <h3 className="text-xs sm:text-sm font-bold text-[#142B4A] uppercase tracking-wider">
           Trigger On-Demand Channel Audit
         </h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 sm:gap-4">
+          {brandProfiles.length > 0 && (
+            <div>
+              <label className="block text-[10px] sm:text-xs font-semibold text-gray-600 mb-1 uppercase">Brand Profile</label>
+              <select
+                value={activeBrandId}
+                onChange={(e) => setSelectedBrandId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-gray-200 text-xs bg-white text-gray-800 focus:outline-none focus:border-[#142B4A]"
+              >
+                {brandProfiles.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div>
             <label className="block text-[10px] sm:text-xs font-semibold text-gray-600 mb-1 uppercase">Channel</label>
             <select
@@ -236,6 +285,19 @@ export default function MonitoringView() {
             </div>
           </div>
         </div>
+
+        <div>
+          <label className="block text-[10px] sm:text-xs font-semibold text-gray-600 mb-1 uppercase">
+            Content Snapshot (Optional — provide copy text for deterministic compliance scoring)
+          </label>
+          <textarea
+            rows={2}
+            value={scanSnapshot}
+            onChange={(e) => setScanSnapshot(e.target.value)}
+            placeholder="Paste captured page/campaign copy here to score compliance deterministically. Leave blank to record an unaudited scan."
+            className="w-full px-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-800 focus:outline-none focus:border-[#142B4A]"
+          />
+        </div>
       </form>
 
       {/* Monitored Assets Table with Touch Scroll */}
@@ -283,29 +345,37 @@ export default function MonitoringView() {
                     {asset.brandProfileName}
                   </td>
                   <td className="px-3 sm:px-6 py-3.5">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-xs text-[#142B4A]">{asset.complianceScore}%</span>
-                      <div className="w-16 h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-[#176B59] rounded-full"
-                          style={{ width: `${asset.complianceScore}%` }}
-                        ></div>
+                    {asset.complianceScore !== null && asset.complianceScore !== undefined ? (
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-xs text-[#142B4A]">{asset.complianceScore}%</span>
+                        <div className="w-16 h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-[#176B59] rounded-full"
+                            style={{ width: `${asset.complianceScore}%` }}
+                          ></div>
+                        </div>
                       </div>
-                    </div>
+                    ) : (
+                      <span className="text-xs text-gray-400 italic">Not Audited</span>
+                    )}
                   </td>
                   <td className="px-3 sm:px-6 py-3.5">
                     <span
                       className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                        asset.status === 'Compliant'
+                        asset.status === 'Compliant' || asset.status === 'Audit Complete'
                           ? 'bg-green-50 text-[#2E7D32] border border-green-200'
-                          : asset.status === 'Warning'
+                          : asset.status === 'Warning' || asset.status === 'Pending Scan' || asset.status === 'Scan Unavailable'
                           ? 'bg-amber-50 text-[#B7791F] border border-amber-200'
                           : 'bg-red-50 text-[#C62828] border border-red-200'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          asset.status === 'Compliant' ? 'bg-green-500' : 'bg-amber-500'
+                          asset.status === 'Compliant' || asset.status === 'Audit Complete'
+                            ? 'bg-green-500'
+                            : asset.status === 'Warning' || asset.status === 'Pending Scan' || asset.status === 'Scan Unavailable'
+                            ? 'bg-amber-500'
+                            : 'bg-red-500'
                         }`}
                       ></span>
                       {asset.status}
@@ -318,6 +388,13 @@ export default function MonitoringView() {
                   </td>
                 </tr>
               ))}
+              {assets.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-6 py-8 text-center text-xs text-gray-400">
+                    No monitoring scans recorded yet. Run an on-demand channel scan above while signed in to the backend.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

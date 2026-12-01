@@ -2,6 +2,12 @@ import mongoose from 'mongoose'
 
 const ReviewDecisionSchema = new mongoose.Schema(
   {
+    brandProfileId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'BrandProfile',
+      index: true,
+      required: false
+    },
     checkId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'ContentCheck',
@@ -34,5 +40,8 @@ const ReviewDecisionSchema = new mongoose.Schema(
     timestamps: true
   }
 )
+
+ReviewDecisionSchema.index({ brandProfileId: 1, decidedAt: -1 })
+ReviewDecisionSchema.index({ checkId: 1, decidedAt: -1 })
 
 export const ReviewDecision = mongoose.model('ReviewDecision', ReviewDecisionSchema)

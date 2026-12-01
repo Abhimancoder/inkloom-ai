@@ -12,15 +12,18 @@ Powered by:
 ================================================================
 """
 
+import os
+import hmac
 import sys
 import re
 import json
+from contextlib import asynccontextmanager
 import numpy as np
 import pandas as pd
 import sklearn
 import matplotlib
 import scipy
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
@@ -41,20 +44,78 @@ from visualizers.chart_generator import (
     render_sentence_distribution_chart
 )
 
+MIN_INTERNAL_SECRET_LENGTH = 24
+
+
+def get_runtime_env() -> str:
+    return (os.getenv("APP_ENV") or os.getenv("ENV") or os.getenv("NODE_ENV") or "development").strip().lower()
+
+
+def is_strict_env(runtime_env: Optional[str] = None) -> bool:
+    env_name = runtime_env if runtime_env is not None else get_runtime_env()
+    return env_name in {"staging", "stage", "production", "prod"}
+
+
+def validate_ml_security_config() -> None:
+    runtime_env = get_runtime_env()
+    secret = os.getenv("INTERNAL_ML_SECRET", "").strip()
+    origins_raw = os.getenv("ALLOWED_ORIGINS", "")
+    parsed_origins = [o.strip() for o in origins_raw.split(",") if o.strip() and o.strip() != "*"]
+
+    if is_strict_env(runtime_env):
+        if len(secret) < MIN_INTERNAL_SECRET_LENGTH:
+            raise RuntimeError(
+                f"Startup aborted: INTERNAL_ML_SECRET (>= {MIN_INTERNAL_SECRET_LENGTH} chars) is mandatory in {runtime_env}."
+            )
+        if not parsed_origins:
+            raise RuntimeError(
+                f"Startup aborted: ALLOWED_ORIGINS must specify explicit trusted origin(s) in {runtime_env} (wildcard * forbidden)."
+            )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_ml_security_config()
+    yield
+
+
 app = FastAPI(
     title="Inkloom AI — Data Science & ML Service",
     description="Statistical NLP, Scikit-Learn Classification, Pandas Trend Analytics, and Matplotlib Visualizations",
-    version="2.0.0"
+    version="2.0.0",
+    lifespan=lifespan
 )
 
-# Enable CORS for Express backend and Vite frontend
+# Restrict CORS strictly to configured staging/production origins (no wildcard + credentials)
+raw_allowed_origins = os.getenv("ALLOWED_ORIGINS", "")
+allowed_origins = [origin.strip() for origin in raw_allowed_origins.split(",") if origin.strip() and origin.strip() != "*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Internal-Secret"],
 )
+
+
+def verify_internal_secret(x_internal_secret: Optional[str] = Header(default=None)):
+    expected = os.getenv("INTERNAL_ML_SECRET", "").strip()
+    runtime_env = get_runtime_env()
+    allow_unauth_dev = (
+        not is_strict_env(runtime_env)
+        and os.getenv("ALLOW_UNAUTH_LOCAL_ML", "").strip().lower() == "true"
+    )
+
+    if not expected:
+        if allow_unauth_dev:
+            return
+        raise HTTPException(
+            status_code=503,
+            detail="Internal ML authentication secret is not configured."
+        )
+
+    if not x_internal_secret or not hmac.compare_digest(x_internal_secret.strip(), expected):
+        raise HTTPException(status_code=401, detail="Unauthorized internal ML service request")
 
 class AnalyzeRequest(BaseModel):
     content: Optional[str] = ""
@@ -97,7 +158,7 @@ def health_check():
         ]
     }
 
-@app.post("/analyze")
+@app.post("/analyze", dependencies=[Depends(verify_internal_secret)])
 def analyze_content(req: AnalyzeRequest):
     """
     Full Data Science & ML Governance Audit:
@@ -187,21 +248,21 @@ def analyze_content(req: AnalyzeRequest):
         "message": f"Data Science audit complete: {tone_result['predictedTone']} ({tone_result['confidenceScore']}%) | Risk: {risk_result['riskTier']} ({risk_result['riskScore']}/100)"
     }
 
-@app.post("/ml/classify-tone")
+@app.post("/ml/classify-tone", dependencies=[Depends(verify_internal_secret)])
 def classify_tone_endpoint(req: ToneClassifyRequest):
     """
     Dedicated endpoint for Scikit-Learn TF-IDF tone classification.
     """
     return tone_classifier.predict_tone(req.text, req.targetTone)
 
-@app.post("/ml/predict-risk")
+@app.post("/ml/predict-risk", dependencies=[Depends(verify_internal_secret)])
 def predict_risk_endpoint(req: RiskPredictRequest):
     """
     Dedicated endpoint for Scikit-Learn Random Forest risk regression.
     """
     return risk_regressor.predict_risk(req.text, req.restrictedPhrases)
 
-@app.get("/visualize/charts")
+@app.get("/visualize/charts", dependencies=[Depends(verify_internal_secret)])
 def get_governance_charts():
     """
     Returns high-resolution Matplotlib visual charts:
@@ -220,14 +281,14 @@ def get_governance_charts():
         "engine": "Matplotlib 3.11 + Pandas 3.0"
     }
 
-@app.get("/analytics/channel-risks")
+@app.get("/analytics/channel-risks", dependencies=[Depends(verify_internal_secret)])
 def get_channel_risks():
     """
     Returns channel compliance metrics computed using Pandas DataFrames.
     """
     return aggregate_channel_compliance()
 
-@app.get("/analytics/timeseries")
+@app.get("/analytics/timeseries", dependencies=[Depends(verify_internal_secret)])
 def get_timeseries():
     """
     Returns 30-day compliance timeseries data generated with Pandas.
@@ -237,8 +298,10 @@ def get_timeseries():
 
 def main():
     import uvicorn
-    print("[Inkloom Data Science Service] Launching FastAPI + Uvicorn server on port 8000...")
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False, log_level="info")
+    validate_ml_security_config()
+    port = int(os.getenv("PORT", "8000"))
+    print(f"[Inkloom Data Science Service] Launching FastAPI + Uvicorn server on port {port} ({get_runtime_env()})...")
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False, log_level="info")
 
 if __name__ == "__main__":
     main()

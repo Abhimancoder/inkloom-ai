@@ -1,108 +1,85 @@
-import express from 'express'
-import cors from 'cors'
 import dotenv from 'dotenv'
 import mongoose from 'mongoose'
-import path from 'path'
-import fs from 'fs'
-import { fileURLToPath } from 'url'
 import { connectDB } from './config/db.js'
+import { getJwtSecret } from './utils/jwt.js'
+import { createApp } from './app.js'
 
-// Route Imports
-import profileRoutes from './routes/profileRoutes.js'
-import checkRoutes from './routes/checkRoutes.js'
-import reviewRoutes from './routes/reviewRoutes.js'
-import assistantRoutes from './routes/assistantRoutes.js'
-import monitoringRoutes from './routes/monitoringRoutes.js'
-import reportRoutes from './routes/reportRoutes.js'
-import alertRoutes from './routes/alertRoutes.js'
-import approvedCopyRoutes from './routes/approvedCopyRoutes.js'
-import rewriteRoutes from './routes/rewriteRoutes.js'
-import integrationRoutes from './routes/integrationRoutes.js'
-
-// Load environment variables from .env
 dotenv.config()
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
+const PORT = Number(process.env.PORT) || 5000
+const HOST = process.env.HOST || '0.0.0.0'
 
-// Ensure private uploads directory exists
-const uploadsDir = path.join(__dirname, 'uploads')
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true })
-}
+/**
+ * Safe startup sequence:
+ * 1. Validate required security configuration (JWT_SECRET in production)
+ * 2. Establish database connection BEFORE opening HTTP listener
+ * 3. Start Express server only after readiness requirements are satisfied
+ * 4. Register graceful shutdown handlers for Render/Railway zero-downtime deploys
+ */
+export async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production'
 
-const app = express()
-const PORT = process.env.PORT || 5000
-
-// Middleware
-app.use(cors())
-app.use(express.json())
-
-// Connect to MongoDB
-// Serve static uploaded media safely
-app.use('/uploads', express.static(uploadsDir))
-
-// Connect to MongoDB Atlas
-connectDB()
-
-// API Routes
-app.use('/api/profiles', profileRoutes)
-app.use('/api/checks', checkRoutes)
-app.use('/api/reviews', reviewRoutes)
-app.use('/api/assistant', assistantRoutes)
-app.use('/api/monitoring', monitoringRoutes)
-app.use('/api/reports', reportRoutes)
-app.use('/api/alerts', alertRoutes)
-app.use('/api/approved-copy', approvedCopyRoutes)
-app.use('/api/rewrites', rewriteRoutes)
-app.use('/api/integrations', integrationRoutes)
-
-// Health Check Endpoint (Required by Phase M1)
-app.get('/api/health', (req, res) => {
-  const dbStatusMap = {
-    0: 'disconnected',
-    1: 'connected',
-    2: 'connecting',
-    3: 'disconnecting'
+  try {
+    getJwtSecret()
+  } catch (err) {
+    console.error(`[Inkloom Startup] ${err.message}`)
+    if (isProd) {
+      process.exit(1)
+    }
   }
 
-  const dbState = mongoose.connection.readyState
+  let dbConnected = false
+  try {
+    dbConnected = await connectDB()
+  } catch (err) {
+    console.error(`[Inkloom Startup] ${err.message}`)
+    process.exit(1)
+  }
 
-  res.status(200).json({
-    status: 'ok',
-    service: 'inkloom-backend',
-    version: '1.0.0',
-    message: 'Inkloom AI Backend is healthy and running',
-    database: {
-      status: dbStatusMap[dbState] || 'unknown',
-      connected: dbState === 1
-    },
-    timestamp: new Date().toISOString()
+  if (!dbConnected && isProd) {
+    console.error('[Inkloom Startup] Refusing to start HTTP listener in production without a connected database.')
+    process.exit(1)
+  }
+
+  const app = createApp()
+  const server = app.listen(PORT, HOST, () => {
+    console.log(`[Inkloom Backend] Server running on ${HOST}:${PORT} (${process.env.NODE_ENV || 'development'})`)
+    console.log(`[Inkloom Backend] Liveness: /api/health | Readiness: /api/ready`)
   })
-})
 
-// Global Error Handler (Handles Multer file errors, validation errors, bad inputs)
-app.use((err, req, res, next) => {
-  console.error('[Inkloom Error]', err.message)
-  res.status(err.status || 400).json({
-    success: false,
-    error: err.message || 'An unexpected error occurred during request processing'
+  let shuttingDown = false
+  const shutdown = async (signal) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log(`[Inkloom Backend] Received ${signal}. Closing HTTP server and database connections...`)
+
+    const forceTimer = setTimeout(() => {
+      console.error('[Inkloom Backend] Graceful shutdown timed out; forcing exit.')
+      process.exit(1)
+    }, 10_000)
+    forceTimer.unref()
+
+    server.close(async () => {
+      try {
+        await mongoose.disconnect()
+        console.log('[Inkloom Backend] Graceful shutdown complete.')
+        process.exit(0)
+      } catch (err) {
+        console.error('[Inkloom Backend] Error disconnecting database:', err?.message || err)
+        process.exit(1)
+      }
+    })
+  }
+
+  process.on('SIGTERM', () => void shutdown('SIGTERM'))
+  process.on('SIGINT', () => void shutdown('SIGINT'))
+
+  return server
+}
+
+if (process.argv[1] && process.argv[1].endsWith('server.js')) {
+  startServer().catch((err) => {
+    console.error('[Inkloom Startup] Unhandled startup failure:', err?.message || err)
+    process.exit(1)
   })
-})
-
-// Fallback 404
-app.use((req, res) => {
-  res.status(404).json({ error: 'Route not found' })
-})
-
-// Start Server
-app.listen(PORT, () => {
-  console.log(`[Inkloom Backend] Server running on http://localhost:${PORT}`)
-  console.log(`[Inkloom Backend] Health check at http://localhost:${PORT}/api/health`)
-  console.log(`[Inkloom Backend] Profiles API at http://localhost:${PORT}/api/profiles`)
-  console.log(`[Inkloom Backend] Checks API at http://localhost:${PORT}/api/checks`)
-  console.log(`[Inkloom Backend] Reviews API at http://localhost:${PORT}/api/reviews`)
-  console.log(`[Inkloom Backend] Approved Copy API at http://localhost:${PORT}/api/approved-copy`)
-  console.log(`[Inkloom Backend] RAG Rewrites API at http://localhost:${PORT}/api/rewrites/generate`)
-  console.log(`[Inkloom Backend] Integrations API at http://localhost:${PORT}/api/integrations`)
-})
+}

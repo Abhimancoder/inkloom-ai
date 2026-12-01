@@ -1,18 +1,23 @@
 import mongoose from 'mongoose'
 
 // ================================================================
-// INKLOOM AI — INTEGRATION CONFIGURATION MODEL (ROUND 3)
+// INKLOOM AI — INTEGRATION CONFIGURATION MODEL (BRAND-SCOPED)
 // ================================================================
-// Stores connector configuration metadata.
+// Stores connector configuration metadata scoped per BrandProfile (or global null for Admin defaults).
 // Secrets are never returned to public client requests.
 
 const IntegrationConfigSchema = new mongoose.Schema(
   {
+    brandProfileId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'BrandProfile',
+      default: null,
+      index: true
+    },
     provider: {
       type: String,
       enum: ['slack', 'hubspot', 'wordpress'],
-      required: true,
-      unique: true
+      required: true
     },
     displayName: {
       type: String,
@@ -25,7 +30,7 @@ const IntegrationConfigSchema = new mongoose.Schema(
     mode: {
       type: String,
       enum: ['live', 'simulation'],
-      default: 'simulation' // First-class simulation mode for judges & offline testing
+      default: 'simulation'
     },
     status: {
       type: String,
@@ -34,7 +39,7 @@ const IntegrationConfigSchema = new mongoose.Schema(
     },
     webhookUrl: {
       type: String,
-      default: '' // Stored only on server
+      default: ''
     },
     targetChannelOrEndpoint: {
       type: String,
@@ -42,7 +47,7 @@ const IntegrationConfigSchema = new mongoose.Schema(
     },
     publishAsDraftOnly: {
       type: Boolean,
-      default: true // Guarantees content remains draft and never auto-publishes publicly
+      default: true
     },
     lastDispatchedAt: {
       type: Date,
@@ -57,5 +62,7 @@ const IntegrationConfigSchema = new mongoose.Schema(
     timestamps: true
   }
 )
+
+IntegrationConfigSchema.index({ provider: 1, brandProfileId: 1 }, { unique: true })
 
 export const IntegrationConfig = mongoose.model('IntegrationConfig', IntegrationConfigSchema)

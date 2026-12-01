@@ -101,6 +101,10 @@ const ContentCheckSchema = new mongoose.Schema(
       type: String,
       default: null
     },
+    assetFilename: {
+      type: String,
+      default: null
+    },
     assetOriginalName: {
       type: String,
       default: null
@@ -130,5 +134,8 @@ const ContentCheckSchema = new mongoose.Schema(
     timestamps: true
   }
 )
+
+ContentCheckSchema.index({ brandProfileId: 1, createdAt: -1 })
+ContentCheckSchema.index({ status: 1, createdAt: -1 })
 
 export const ContentCheck = mongoose.model('ContentCheck', ContentCheckSchema)

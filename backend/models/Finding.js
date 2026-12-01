@@ -62,4 +62,6 @@ const FindingSchema = new mongoose.Schema(
   }
 )
 
+FindingSchema.index({ checkId: 1, severityType: 1 })
+
 export const Finding = mongoose.model('Finding', FindingSchema)

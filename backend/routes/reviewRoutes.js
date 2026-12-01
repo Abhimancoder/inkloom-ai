@@ -1,121 +1,165 @@
 import express from 'express'
-import mongoose from 'mongoose'
 import { ReviewDecision } from '../models/ReviewDecision.js'
 import { ContentCheck } from '../models/ContentCheck.js'
 import { triggerApprovalWebhooks } from '../services/webhookService.js'
+import { PERMISSIONS, ROLES, toReviewerRoleEnum } from '../constants/roles.js'
+import {
+  authenticate,
+  authorize,
+  isBrandAuthorized,
+  applyBrandScopeFilter
+} from '../middleware/auth.js'
+import { requireDbReady } from '../middleware/dbReady.js'
+import {
+  validateReviewPayload,
+  parsePaginationParams,
+  applyPaginatedQuery
+} from '../middleware/validate.js'
 
-const router = express.Router()
+export function createReviewRouter({ rateLimiters, dbReadyMiddleware = requireDbReady, authMiddleware = authenticate } = {}) {
+  const router = express.Router()
+  const readLim = rateLimiters?.readLimiter || ((_req, _res, next) => next())
+  const writeLim = rateLimiters?.writeLimiter || ((_req, _res, next) => next())
 
-// GET /api/reviews - Get history of recorded human review decisions
-router.get('/', async (req, res) => {
-  try {
-    const reviews = await ReviewDecision.find()
-      .populate('checkId', 'title channel brandProfileName status')
-      .sort({ decidedAt: -1 })
+  // GET /api/reviews - Paginated review decisions scoped at DB query level to authorized brands
+  router.get(
+    '/',
+    authMiddleware,
+    readLim,
+    authorize(PERMISSIONS.REVIEW_READ),
+    dbReadyMiddleware,
+    async (req, res, next) => {
+      try {
+        const pagination = parsePaginationParams(req, { defaultLimit: 25, maxLimit: 100 })
+        if (pagination.error) {
+          return res.status(400).json({ success: false, error: pagination.error })
+        }
 
-    res.status(200).json({ success: true, count: reviews.length, data: reviews })
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message })
-  }
-})
+        let reviewFilter = {}
+        if (req.user.role !== ROLES.ADMIN) {
+          const checkScopeQuery = applyBrandScopeFilter(req.user, {})
+          const checkFind = ContentCheck.find(checkScopeQuery)
+          const scopedChecks = typeof checkFind?.select === 'function'
+            ? await checkFind.select('_id')
+            : await checkFind
+          const authorizedCheckIds = Array.isArray(scopedChecks) ? scopedChecks.map((c) => c._id) : []
 
-// POST /api/reviews - Record a human reviewer decision & dispatch approval webhooks
-router.post('/', async (req, res) => {
-  try {
-    const { checkId, decision, reviewerName, reviewerRole, reviewerNotes } = req.body
+          reviewFilter = {
+            $or: [
+              { brandProfileId: { $in: req.user.brandIds } },
+              { checkId: { $in: authorizedCheckIds } }
+            ]
+          }
+        }
 
-    if (!checkId || !decision) {
-      return res.status(400).json({
-        success: false,
-        error: 'checkId and decision (Approved, Changes Requested, Dismissed) are required'
-      })
-    }
+        const baseQuery = ReviewDecision.find(reviewFilter)
+        const populated = typeof baseQuery?.populate === 'function'
+          ? baseQuery.populate('checkId', 'title channel brandProfileId brandProfileName status')
+          : baseQuery
+        const sorted = typeof populated?.sort === 'function'
+          ? populated.sort({ decidedAt: -1, _id: -1 })
+          : populated
 
-    const allowedDecisions = ['Approved', 'Changes Requested', 'Dismissed']
-    if (!allowedDecisions.includes(decision)) {
-      return res.status(400).json({ success: false, error: 'decision must be Approved, Changes Requested, or Dismissed' })
-    }
+        const reviews = await applyPaginatedQuery(sorted, pagination)
+        const total = typeof ReviewDecision.countDocuments === 'function'
+          ? await ReviewDecision.countDocuments(reviewFilter)
+          : reviews.length
 
-    let check = null
-    if (mongoose.isValidObjectId(checkId)) {
-      check = await ContentCheck.findById(checkId)
-    }
-
-    // Fallback mock check if offline/demo
-    if (!check) {
-      check = {
-        _id: checkId,
-        title: 'Brand Marketing Content Check',
-        channel: 'Email Marketing',
-        brandProfileName: 'TechCorp Enterprise'
+        res.status(200).json({
+          success: true,
+          count: reviews.length,
+          pagination: {
+            page: pagination.page,
+            limit: pagination.limit,
+            total,
+            totalPages: Math.max(1, Math.ceil(total / pagination.limit))
+          },
+          data: reviews
+        })
+      } catch (error) {
+        next(error)
       }
     }
+  )
 
-    // STRICT HUMAN GATE:
-    // If decision === 'Approved', trigger Slack/CMS webhooks!
-    let webhookResults = null
-    if (decision === 'Approved') {
-      webhookResults = await triggerApprovalWebhooks({
-        check,
-        decision,
-        reviewerName: reviewerName || 'Human Reviewer',
-        reviewerNotes: reviewerNotes || ''
-      })
-      console.log(`[Inkloom Backend] 🚀 Approval webhooks dispatched for "${check.title}":`, webhookResults)
-    }
+  // POST /api/reviews - Record authorized human reviewer decision & trigger approval webhooks
+  router.post(
+    '/',
+    authMiddleware,
+    writeLim,
+    authorize(PERMISSIONS.REVIEW_DECIDE),
+    dbReadyMiddleware,
+    validateReviewPayload,
+    async (req, res, next) => {
+      try {
+        const { checkId, decision, reviewerNotes } = req.validatedBody
 
-    // If checkId is a local/mock ID (from offline mode), return graceful response
-    if (!mongoose.isValidObjectId(checkId)) {
-      return res.status(200).json({
-        success: true,
-        message: `Content check marked as ${decision}`,
-        data: {
+        const check = await ContentCheck.findById(checkId)
+        if (!check) {
+          return res.status(404).json({ success: false, error: 'Content check not found' })
+        }
+
+        if (!isBrandAuthorized(req.user, check.brandProfileId)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: you are not authorized to review content for this brand.'
+          })
+        }
+
+        // Identity and role are derived strictly from verified JWT claims
+        const verifiedReviewerName = req.user.name
+        const verifiedReviewerRole = toReviewerRoleEnum(req.user.role)
+
+        // STRICT HUMAN GATE: Webhooks dispatch ONLY on explicit Approved decision
+        let webhookResults = null
+        if (decision === 'Approved') {
+          webhookResults = await triggerApprovalWebhooks({
+            check,
+            decision,
+            reviewerName: verifiedReviewerName,
+            reviewerNotes
+          })
+        }
+
+        const newDecision = await ReviewDecision.create({
+          brandProfileId: check.brandProfileId,
           checkId,
           decision,
-          reviewerName: reviewerName || 'Human Reviewer',
-          reviewerNotes: reviewerNotes || '',
-          webhookResults
+          reviewerName: verifiedReviewerName,
+          reviewerRole: verifiedReviewerRole,
+          reviewerNotes
+        })
+
+        let newStatus = 'Pending Review'
+        let newStatusType = 'warning'
+        if (decision === 'Approved') {
+          newStatus = 'Approved'
+          newStatusType = 'passed'
+        } else if (decision === 'Changes Requested') {
+          newStatus = 'Changes Requested'
+          newStatusType = 'critical'
+        } else if (decision === 'Dismissed') {
+          newStatus = 'Dismissed'
+          newStatusType = 'warning'
         }
-      })
+
+        check.status = newStatus
+        check.statusType = newStatusType
+        await check.save()
+
+        res.status(201).json({
+          success: true,
+          message: `Content check marked as ${decision}`,
+          data: newDecision,
+          webhookResults
+        })
+      } catch (error) {
+        next(error)
+      }
     }
+  )
 
-    // Save reviewer decision in MongoDB
-    const newDecision = await ReviewDecision.create({
-      checkId,
-      decision,
-      reviewerName: reviewerName || 'Human Reviewer',
-      reviewerRole: reviewerRole || 'Brand Team',
-      reviewerNotes: reviewerNotes || ''
-    })
+  return router
+}
 
-    // Update parent check's status in ContentCheck
-    let newStatus = 'Pending Review'
-    let newStatusType = 'warning'
-
-    if (decision === 'Approved') {
-      newStatus = 'Approved'
-      newStatusType = 'passed'
-    } else if (decision === 'Changes Requested') {
-      newStatus = 'Changes Requested'
-      newStatusType = 'critical'
-    } else if (decision === 'Dismissed') {
-      newStatus = 'Dismissed'
-      newStatusType = 'warning'
-    }
-
-    check.status = newStatus
-    check.statusType = newStatusType
-    await check.save()
-
-    res.status(201).json({
-      success: true,
-      message: `Content check marked as ${decision}`,
-      data: newDecision,
-      webhookResults
-    })
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message })
-  }
-})
-
-export default router
+export default createReviewRouter()

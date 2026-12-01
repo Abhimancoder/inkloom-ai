@@ -2,6 +2,12 @@
 
 const MonitoringScanSchema = new mongoose.Schema(
   {
+    brandProfileId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'BrandProfile',
+      index: true,
+      required: false
+    },
     assetName: {
       type: String,
       required: true,
@@ -18,11 +24,11 @@ const MonitoringScanSchema = new mongoose.Schema(
     },
     brandProfileName: {
       type: String,
-      default: 'Acme Corp'
+      default: 'Enterprise Brand'
     },
     complianceScore: {
       type: Number,
-      default: 95
+      default: null
     },
     issuesDetected: {
       type: Number,
@@ -30,8 +36,8 @@ const MonitoringScanSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['Compliant', 'Warning', 'Flagged Violation', 'Scanning'],
-      default: 'Compliant'
+      enum: ['Pending Scan', 'Audit Complete', 'Issues Found', 'Scan Unavailable', 'Compliant', 'Warning', 'Flagged Violation', 'Scanning'],
+      default: 'Pending Scan'
     },
     lastScannedAt: {
       type: Date,
@@ -39,7 +45,7 @@ const MonitoringScanSchema = new mongoose.Schema(
     },
     details: {
       type: String,
-      default: 'Scheduled automated channel scan completed. All visual rules and terminology matched.'
+      default: 'Monitoring record queued without auditable content snapshot.'
     }
   },
   {

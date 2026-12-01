@@ -2,6 +2,16 @@
 
 const AlertSchema = new mongoose.Schema(
   {
+    brandProfileId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'BrandProfile',
+      index: true,
+      required: false
+    },
+    brandProfileName: {
+      type: String,
+      default: ''
+    },
     title: {
       type: String,
       required: true

@@ -1,22 +1,15 @@
 import { getPalette } from 'colorthief'
-import fs from 'fs'
-import path from 'path'
+import sharp from 'sharp'
 
 // ================================================================
-// INKLOOM AI — MULTI-MODAL VISUAL AUDIT SERVICE (PHASE M8 / ROUND 3)
+// INKLOOM AI — MULTI-MODAL VISUAL AUDIT SERVICE
 // ================================================================
 
-/**
- * Convert RGB to Hex String (e.g. [20, 43, 74] -> "#142B4A")
- */
 export function rgbToHex(r, g, b) {
   const toHex = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0')
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase()
 }
 
-/**
- * Convert Hex String to RGB object (e.g. "#142B4A" -> { r: 20, g: 43, b: 74 })
- */
 export function hexToRgb(hex) {
   if (!hex) return { r: 0, g: 0, b: 0 }
   let clean = hex.replace('#', '').trim()
@@ -31,10 +24,6 @@ export function hexToRgb(hex) {
   }
 }
 
-/**
- * Calculate WCAG 2.1 Relative Luminance for an sRGB color
- * W3C Spec: https://www.w3.org/TR/WCAG21/#dfn-relative-luminance
- */
 export function calculateRelativeLuminance(r, g, b) {
   const [sR, sG, sB] = [r, g, b].map((v) => {
     const val = v / 255
@@ -43,11 +32,6 @@ export function calculateRelativeLuminance(r, g, b) {
   return 0.2126 * sR + 0.7152 * sG + 0.0722 * sB
 }
 
-/**
- * Calculate WCAG 2.1 Contrast Ratio between two RGB or Hex colors
- * Formula: (L1 + 0.05) / (L2 + 0.05) where L1 is lighter
- * Returns a ratio between 1.0 and 21.0, rounded to 2 decimal places.
- */
 export function calculateContrastRatio(colorA, colorB) {
   const rgbA = typeof colorA === 'string' ? hexToRgb(colorA) : colorA
   const rgbB = typeof colorB === 'string' ? hexToRgb(colorB) : colorB
@@ -62,10 +46,6 @@ export function calculateContrastRatio(colorA, colorB) {
   return Math.round(ratio * 100) / 100
 }
 
-/**
- * Calculate Euclidean Color Distance between two HEX colors
- * Standard color difference tolerance in sRGB space
- */
 export function calculateColorDistance(hex1, hex2) {
   const rgb1 = hexToRgb(hex1)
   const rgb2 = hexToRgb(hex2)
@@ -75,9 +55,6 @@ export function calculateColorDistance(hex1, hex2) {
   return Math.sqrt(dr * dr + dg * dg + db * db)
 }
 
-/**
- * Check if a given HEX color matches any approved palette color within tolerance
- */
 export function findClosestApprovedColor(testHex, approvedPalette, tolerance = 48) {
   if (!approvedPalette || approvedPalette.length === 0) {
     return { isMatch: false, closest: null, distance: 999 }
@@ -101,16 +78,18 @@ export function findClosestApprovedColor(testHex, approvedPalette, tolerance = 4
   }
 }
 
-/**
- * Perform complete Multi-Modal Visual Brand Audit on an uploaded image asset
- * @param {string} filePath - Absolute path to uploaded asset
- * @param {object} brandProfile - Target BrandProfile document
- * @param {object} assetMetadata - Safe metadata (originalName, mimeType, size)
- */
-export async function auditVisualAsset(filePath, brandProfile, assetMetadata = {}) {
+export async function auditVisualAsset(
+  filePath,
+  brandProfile,
+  assetMetadata = {},
+  { getPaletteFn = getPalette, sharpFn = sharp } = {}
+) {
+  if (!filePath || typeof filePath !== 'string') {
+    throw new Error('Visual asset file path is required for visual auditing.')
+  }
+
   const findings = []
 
-  // Default Brand Palette if not explicitly defined
   const approvedPalette = (brandProfile?.approvedPalette && brandProfile.approvedPalette.length > 0)
     ? brandProfile.approvedPalette
     : ['#142B4A', '#176B59', '#F5F7FA', '#FFFFFF', '#202833', '#C62828', '#B7791F', '#2E7D32']
@@ -118,10 +97,25 @@ export async function auditVisualAsset(filePath, brandProfile, assetMetadata = {
   const targetContrastRatio = brandProfile?.contrastTarget || 4.5
   const contrastLevel = brandProfile?.contrastLevel || 'AA'
 
-  // 1. Dominant Color Extraction using colorthief
-  let extractedPalette = []
+  // Verify structural image metadata using Sharp
+  let decodedMeta = null
   try {
-    const rawPalette = await getPalette(filePath, 6)
+    const meta = await sharpFn(filePath, { failOn: 'error' }).metadata()
+    if (!meta?.width || !meta?.height) {
+      throw new Error('Missing decoded image dimensions')
+    }
+    decodedMeta = { width: meta.width, height: meta.height, format: meta.format }
+  } catch (sharpErr) {
+    throw new Error(`Visual asset could not be decoded safely: ${sharpErr.message}`)
+  }
+
+  // Dominant Color Extraction using colorthief — NEVER fabricate synthetic colors on error
+  let extractedPalette = []
+  let paletteExtractionUnavailable = false
+  let paletteExtractionError = null
+
+  try {
+    const rawPalette = await getPaletteFn(filePath, 6)
     if (Array.isArray(rawPalette) && rawPalette.length > 0) {
       extractedPalette = rawPalette.map((c) => {
         const r = c._r ?? c[0]
@@ -138,109 +132,153 @@ export async function auditVisualAsset(filePath, brandProfile, assetMetadata = {
           distance: matchResult.distance
         }
       })
+    } else {
+      paletteExtractionUnavailable = true
+      paletteExtractionError = 'No dominant swatches could be extracted from the image.'
     }
   } catch (err) {
-    console.warn('[Visual Audit Engine] Color extraction fallback:', err.message)
-    // Fallback baseline colors
-    extractedPalette = [
-      { hex: '#142B4A', rgb: [20, 43, 74], proportion: 55, isApproved: true },
-      { hex: '#F5F7FA', rgb: [245, 247, 250], proportion: 45, isApproved: true }
-    ]
+    paletteExtractionUnavailable = true
+    paletteExtractionError = err?.message || 'Color extraction library failed on this image.'
   }
 
-  // 2. Palette Compliance Findings
-  const unapprovedColors = extractedPalette.filter((c) => !c.isApproved && c.proportion >= 5)
-
-  if (unapprovedColors.length > 0) {
-    unapprovedColors.forEach((color) => {
-      findings.push({
-        severity: 'Critical',
-        severityType: 'critical',
-        findingType: 'visual',
-        category: 'Brand Color Palette',
-        excerpt: `Dominant color ${color.hex} (${color.proportion}% of asset surface)`,
-        matchedRule: `Strict Brand Palette Rule for ${brandProfile?.name || 'Enterprise Guidelines'}`,
-        explanation: `The color ${color.hex} was detected on ${color.proportion}% of the visual asset but is not included in the approved brand guidelines. Closest approved shade is ${color.closestApproved} (variance distance: ${color.distance}).`,
-        confidence: 'Deterministic Color Extraction (96%)',
-        suggestedCorrection: `Replace ${color.hex} with approved primary ${brandProfile?.primaryColor || '#142B4A'} or accent ${brandProfile?.secondaryColor || '#176B59'}.`,
-        status: 'Needs Review',
-        visualDetails: {
-          extractedHex: color.hex,
-          closestApprovedHex: color.closestApproved,
-          proportion: color.proportion
-        }
-      })
-    })
-  } else {
+  // Palette Compliance Findings
+  if (paletteExtractionUnavailable || extractedPalette.length === 0) {
     findings.push({
-      severity: 'Passed',
-      severityType: 'passed',
+      severity: 'Warning',
+      severityType: 'warning',
       findingType: 'visual',
       category: 'Brand Color Palette',
-      excerpt: `Extracted colors: ${extractedPalette.slice(0, 3).map((c) => c.hex).join(', ')}`,
-      matchedRule: 'Approved Brand Palette Alignment',
-      explanation: 'All dominant surface colors match the locked brand guidelines within acceptable delta-E tolerance.',
-      confidence: 'High (Verified)',
-      suggestedCorrection: null,
-      status: 'Passed Check',
+      excerpt: assetMetadata.originalName || 'Uploaded visual asset',
+      matchedRule: 'Automated Palette Extraction Unavailable',
+      explanation: `Automated color extraction could not process this visual asset (${paletteExtractionError}). No synthetic palette colors were assumed; manual brand color inspection is required.`,
+      confidence: 'Unavailable (Extraction Failed)',
+      suggestedCorrection: 'Inspect artwork colors manually against the approved brand HEX swatches.',
+      status: 'Needs Review',
       visualDetails: {
-        palette: extractedPalette.map((c) => c.hex)
+        extractionUnavailable: true,
+        reason: paletteExtractionError
       }
     })
+  } else {
+    const unapprovedColors = extractedPalette.filter((c) => !c.isApproved && c.proportion >= 5)
+
+    if (unapprovedColors.length > 0) {
+      unapprovedColors.forEach((color) => {
+        findings.push({
+          severity: 'Critical',
+          severityType: 'critical',
+          findingType: 'visual',
+          category: 'Brand Color Palette',
+          excerpt: `Dominant color ${color.hex} (${color.proportion}% of asset surface)`,
+          matchedRule: `Strict Brand Palette Rule for ${brandProfile?.name || 'Enterprise Guidelines'}`,
+          explanation: `The color ${color.hex} was detected on ${color.proportion}% of the visual asset but is not included in the approved brand guidelines. Closest approved shade is ${color.closestApproved} (variance distance: ${color.distance}).`,
+          confidence: 'Deterministic Color Extraction (96%)',
+          suggestedCorrection: `Replace ${color.hex} with approved primary ${brandProfile?.primaryColor || '#142B4A'} or accent ${brandProfile?.secondaryColor || '#176B59'}.`,
+          status: 'Needs Review',
+          visualDetails: {
+            extractedHex: color.hex,
+            closestApprovedHex: color.closestApproved,
+            proportion: color.proportion
+          }
+        })
+      })
+    } else {
+      findings.push({
+        severity: 'Passed',
+        severityType: 'passed',
+        findingType: 'visual',
+        category: 'Brand Color Palette',
+        excerpt: `Extracted colors: ${extractedPalette.slice(0, 3).map((c) => c.hex).join(', ')}`,
+        matchedRule: 'Approved Brand Palette Alignment',
+        explanation: 'All dominant surface colors match the locked brand guidelines within acceptable delta-E tolerance.',
+        confidence: 'High (Verified)',
+        suggestedCorrection: null,
+        status: 'Passed Check',
+        visualDetails: {
+          palette: extractedPalette.map((c) => c.hex)
+        }
+      })
+    }
   }
 
-  // 3. WCAG Contrast Audit
-  // Test contrast between top 2 dominant colors (typically foreground & background)
-  const topColorA = extractedPalette[0]?.hex || '#142B4A'
-  const topColorB = extractedPalette[1]?.hex || '#FFFFFF'
-  const actualRatio = calculateContrastRatio(topColorA, topColorB)
-  const passesContrast = actualRatio >= targetContrastRatio
+  // WCAG Contrast Audit ONLY when at least 2 real extracted swatches exist
+  let contrastSummary = null
+  if (extractedPalette.length >= 2) {
+    const topColorA = extractedPalette[0].hex
+    const topColorB = extractedPalette[1].hex
+    const actualRatio = calculateContrastRatio(topColorA, topColorB)
+    const passesContrast = actualRatio >= targetContrastRatio
 
-  if (passesContrast) {
-    findings.push({
-      severity: 'Passed',
-      severityType: 'passed',
-      findingType: 'visual',
-      category: 'WCAG Contrast Ratio',
-      excerpt: `Foreground ${topColorA} on Background ${topColorB}`,
-      matchedRule: `WCAG 2.1 Level ${contrastLevel} Minimum Contrast (Target: ${targetContrastRatio}:1)`,
-      explanation: `Calculated contrast ratio is ${actualRatio}:1, which exceeds the required ${targetContrastRatio}:1 threshold for accessible, legible brand communication.`,
-      confidence: 'Mathematical Calculation (100%)',
-      suggestedCorrection: null,
-      status: 'Passed Check',
-      visualDetails: {
-        foregroundHex: topColorA,
-        backgroundHex: topColorB,
-        actualRatio,
-        targetRatio: targetContrastRatio,
-        standard: `WCAG 2.1 ${contrastLevel}`
-      }
-    })
+    contrastSummary = {
+      available: true,
+      foreground: topColorA,
+      background: topColorB,
+      ratio: actualRatio,
+      passes: passesContrast,
+      standard: `WCAG 2.1 ${contrastLevel}`
+    }
+
+    if (passesContrast) {
+      findings.push({
+        severity: 'Passed',
+        severityType: 'passed',
+        findingType: 'visual',
+        category: 'WCAG Contrast Ratio',
+        excerpt: `Dominant pair ${topColorA} vs ${topColorB}`,
+        matchedRule: `WCAG 2.1 Level ${contrastLevel} Minimum Contrast (Target: ${targetContrastRatio}:1)`,
+        explanation: `Calculated contrast ratio between primary dominant swatches is ${actualRatio}:1, meeting the ${targetContrastRatio}:1 threshold.`,
+        confidence: 'Mathematical Calculation (100%)',
+        suggestedCorrection: null,
+        status: 'Passed Check',
+        visualDetails: {
+          foregroundHex: topColorA,
+          backgroundHex: topColorB,
+          actualRatio,
+          targetRatio: targetContrastRatio,
+          standard: `WCAG 2.1 ${contrastLevel}`
+        }
+      })
+    } else {
+      findings.push({
+        severity: 'Warning',
+        severityType: 'warning',
+        findingType: 'visual',
+        category: 'WCAG Contrast Ratio',
+        excerpt: `Low contrast: ${topColorA} on ${topColorB} (${actualRatio}:1)`,
+        matchedRule: `WCAG 2.1 Level ${contrastLevel} Minimum Contrast (Required: ${targetContrastRatio}:1)`,
+        explanation: `The calculated contrast ratio of ${actualRatio}:1 fails the required ${targetContrastRatio}:1 threshold.`,
+        confidence: 'Mathematical Calculation (100%)',
+        suggestedCorrection: `Adjust background to lighter tone (#FFFFFF / #F5F7FA) or darken foreground to #142B4A to achieve at least ${targetContrastRatio}:1 ratio.`,
+        status: 'Needs Review',
+        visualDetails: {
+          foregroundHex: topColorA,
+          backgroundHex: topColorB,
+          actualRatio,
+          targetRatio: targetContrastRatio,
+          standard: `WCAG 2.1 ${contrastLevel}`
+        }
+      })
+    }
   } else {
     findings.push({
       severity: 'Warning',
       severityType: 'warning',
       findingType: 'visual',
       category: 'WCAG Contrast Ratio',
-      excerpt: `Low contrast: ${topColorA} on ${topColorB} (${actualRatio}:1)`,
-      matchedRule: `WCAG 2.1 Level ${contrastLevel} Minimum Contrast (Required: ${targetContrastRatio}:1)`,
-      explanation: `The calculated contrast ratio of ${actualRatio}:1 fails the required ${targetContrastRatio}:1 threshold. Low contrast text or icons may cause readability issues for customers with visual impairments.`,
-      confidence: 'Mathematical Calculation (100%)',
-      suggestedCorrection: `Adjust background to lighter tone (#FFFFFF / #F5F7FA) or darken foreground to #142B4A to achieve at least ${targetContrastRatio}:1 ratio.`,
+      excerpt: 'WCAG contrast calculation unavailable',
+      matchedRule: `WCAG 2.1 Level ${contrastLevel} Minimum Contrast`,
+      explanation: 'At least two extracted palette swatches are required to compute automated WCAG contrast. Perform manual text/background contrast inspection.',
+      confidence: 'Unavailable (Insufficient Extracted Swatches)',
+      suggestedCorrection: 'Verify foreground/background text contrast manually against WCAG 2.1 thresholds.',
       status: 'Needs Review',
       visualDetails: {
-        foregroundHex: topColorA,
-        backgroundHex: topColorB,
-        actualRatio,
-        targetRatio: targetContrastRatio,
-        standard: `WCAG 2.1 ${contrastLevel}`
+        available: false,
+        requiresHumanReview: true
       }
     })
   }
 
-  // 4. Logo Clear-Space Verification (Honest Reporting)
-  // Per prompt guidelines: Only report measured clear-space when reference logo & reliable detection exist.
-  // Otherwise explicitly report "Needs manual review" — NEVER fake automated measurements.
+  // Logo Clear-Space Verification (Honest Reporting — never fabricated)
   const hasLogoReference = Boolean(brandProfile?.logoReferenceUrl)
   const clearSpaceRuleDesc = brandProfile?.clearSpaceRule || '0.5x minimum clear space around logo mark'
 
@@ -270,7 +308,7 @@ export async function auditVisualAsset(filePath, brandProfile, assetMetadata = {
       category: 'Logo Clear-Space Inspection',
       excerpt: 'Logo reference asset',
       matchedRule: 'Brand Mark Integrity & Clear-Space Padding',
-      explanation: 'No reference logo vector/PNG is registered in this Brand Profile. Automated clear-space measurement cannot be reliably executed without an approved baseline mark. A human reviewer must inspect the visual asset.',
+      explanation: 'No reference logo vector/PNG is registered in this Brand Profile. Automated clear-space measurement cannot be reliably executed without an approved baseline mark.',
       confidence: 'Honest Disclosure (Manual Review Required)',
       suggestedCorrection: 'Register an official logo reference asset in Brand Guidelines to enable automated baseline comparison.',
       status: 'Needs Review',
@@ -284,13 +322,12 @@ export async function auditVisualAsset(filePath, brandProfile, assetMetadata = {
   return {
     findings,
     extractedPalette,
-    contrast: {
-      foreground: topColorA,
-      background: topColorB,
-      ratio: actualRatio,
-      passes: passesContrast,
-      standard: `WCAG 2.1 ${contrastLevel}`
-    },
-    assetMetadata
+    paletteExtractionUnavailable,
+    paletteExtractionError,
+    contrast: contrastSummary,
+    assetMetadata: {
+      ...assetMetadata,
+      dimensions: decodedMeta
+    }
   }
 }

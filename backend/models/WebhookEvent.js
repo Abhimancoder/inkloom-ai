@@ -1,7 +1,7 @@
 import mongoose from 'mongoose'
 
 // ================================================================
-// INKLOOM AI — WEBHOOK EVENT & AUDIT LOG MODEL (ROUND 3)
+// INKLOOM AI — WEBHOOK EVENT & AUDIT LOG MODEL
 // ================================================================
 
 const WebhookEventSchema = new mongoose.Schema(
@@ -13,8 +13,13 @@ const WebhookEventSchema = new mongoose.Schema(
     },
     idempotencyKey: {
       type: String,
-      required: true,
-      index: true // Prevents duplicate delivery if approved multiple times
+      required: true
+    },
+    brandProfileId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'BrandProfile',
+      index: true,
+      required: false
     },
     checkId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -27,7 +32,7 @@ const WebhookEventSchema = new mongoose.Schema(
     },
     brandProfileName: {
       type: String,
-      default: 'TechCorp Enterprise'
+      default: 'Enterprise Brand'
     },
     provider: {
       type: String,
@@ -36,7 +41,7 @@ const WebhookEventSchema = new mongoose.Schema(
     },
     triggerAction: {
       type: String,
-      default: 'Approved' // Strictly triggered ONLY upon human approval
+      default: 'Approved'
     },
     status: {
       type: String,
@@ -70,6 +75,15 @@ const WebhookEventSchema = new mongoose.Schema(
   },
   {
     timestamps: true
+  }
+)
+
+// Partial unique index guarantees concurrent approvals cannot deliver duplicates while allowing retries after Failed deliveries
+WebhookEventSchema.index(
+  { idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { status: { $in: ['Pending', 'Delivered', 'Simulated'] } }
   }
 )
 

@@ -1,0 +1,165 @@
+/**
+ * Centralized Role & Permission Definitions for Inkloom AI Backend RBAC.
+ * Permissions are always enforced server-side from verified JWT identity claims.
+ */
+
+export const ROLES = Object.freeze({
+  ADMIN: 'Admin',
+  BRAND_MANAGER: 'Brand Manager',
+  COMPLIANCE_OFFICER: 'Compliance Officer',
+  LEGAL_TEAM: 'Legal Team',
+  MARKETING_TEAM: 'Marketing Team',
+  BRAND_TEAM: 'Brand Team',
+  CONTENT_AUTHOR: 'Content Author',
+  VIEWER: 'Viewer'
+})
+
+export const ALL_ROLES = Object.freeze(Object.values(ROLES))
+
+export const PERMISSIONS = Object.freeze({
+  PROFILE_READ: 'profile:read',
+  PROFILE_CREATE: 'profile:create',
+  PROFILE_UPDATE: 'profile:update',
+  CHECK_READ: 'check:read',
+  CHECK_CREATE: 'check:create',
+  REVIEW_READ: 'review:read',
+  REVIEW_DECIDE: 'review:decide',
+  COPY_READ: 'copy:read',
+  COPY_MANAGE: 'copy:manage',
+  REWRITE_GENERATE: 'rewrite:generate',
+  INTEGRATION_READ: 'integration:read',
+  INTEGRATION_MANAGE: 'integration:manage',
+  MONITORING_READ: 'monitoring:read',
+  MONITORING_TRIGGER: 'monitoring:trigger',
+  REPORT_READ: 'report:read',
+  ALERT_READ: 'alert:read',
+  ALERT_UPDATE: 'alert:update',
+  ASSISTANT_CHAT: 'assistant:chat'
+})
+
+export const ROLE_PERMISSIONS = Object.freeze({
+  [ROLES.ADMIN]: Object.freeze(Object.values(PERMISSIONS)),
+
+  [ROLES.BRAND_MANAGER]: Object.freeze([
+    PERMISSIONS.PROFILE_READ,
+    PERMISSIONS.PROFILE_CREATE,
+    PERMISSIONS.PROFILE_UPDATE,
+    PERMISSIONS.CHECK_READ,
+    PERMISSIONS.CHECK_CREATE,
+    PERMISSIONS.REVIEW_READ,
+    PERMISSIONS.REVIEW_DECIDE,
+    PERMISSIONS.COPY_READ,
+    PERMISSIONS.COPY_MANAGE,
+    PERMISSIONS.REWRITE_GENERATE,
+    PERMISSIONS.INTEGRATION_READ,
+    PERMISSIONS.INTEGRATION_MANAGE,
+    PERMISSIONS.MONITORING_READ,
+    PERMISSIONS.MONITORING_TRIGGER,
+    PERMISSIONS.REPORT_READ,
+    PERMISSIONS.ALERT_READ,
+    PERMISSIONS.ALERT_UPDATE,
+    PERMISSIONS.ASSISTANT_CHAT
+  ]),
+
+  [ROLES.COMPLIANCE_OFFICER]: Object.freeze([
+    PERMISSIONS.PROFILE_READ,
+    PERMISSIONS.CHECK_READ,
+    PERMISSIONS.REVIEW_READ,
+    PERMISSIONS.REVIEW_DECIDE,
+    PERMISSIONS.COPY_READ,
+    PERMISSIONS.REWRITE_GENERATE,
+    PERMISSIONS.INTEGRATION_READ,
+    PERMISSIONS.MONITORING_READ,
+    PERMISSIONS.MONITORING_TRIGGER,
+    PERMISSIONS.REPORT_READ,
+    PERMISSIONS.ALERT_READ,
+    PERMISSIONS.ALERT_UPDATE,
+    PERMISSIONS.ASSISTANT_CHAT
+  ]),
+
+  [ROLES.LEGAL_TEAM]: Object.freeze([
+    PERMISSIONS.PROFILE_READ,
+    PERMISSIONS.CHECK_READ,
+    PERMISSIONS.REVIEW_READ,
+    PERMISSIONS.REVIEW_DECIDE,
+    PERMISSIONS.COPY_READ,
+    PERMISSIONS.INTEGRATION_READ,
+    PERMISSIONS.MONITORING_READ,
+    PERMISSIONS.REPORT_READ,
+    PERMISSIONS.ALERT_READ,
+    PERMISSIONS.ASSISTANT_CHAT
+  ]),
+
+  [ROLES.BRAND_TEAM]: Object.freeze([
+    PERMISSIONS.PROFILE_READ,
+    PERMISSIONS.PROFILE_UPDATE,
+    PERMISSIONS.CHECK_READ,
+    PERMISSIONS.CHECK_CREATE,
+    PERMISSIONS.REVIEW_READ,
+    PERMISSIONS.REVIEW_DECIDE,
+    PERMISSIONS.COPY_READ,
+    PERMISSIONS.COPY_MANAGE,
+    PERMISSIONS.REWRITE_GENERATE,
+    PERMISSIONS.INTEGRATION_READ,
+    PERMISSIONS.MONITORING_READ,
+    PERMISSIONS.REPORT_READ,
+    PERMISSIONS.ALERT_READ,
+    PERMISSIONS.ALERT_UPDATE,
+    PERMISSIONS.ASSISTANT_CHAT
+  ]),
+
+  [ROLES.MARKETING_TEAM]: Object.freeze([
+    PERMISSIONS.PROFILE_READ,
+    PERMISSIONS.CHECK_READ,
+    PERMISSIONS.CHECK_CREATE,
+    PERMISSIONS.REVIEW_READ,
+    PERMISSIONS.COPY_READ,
+    PERMISSIONS.REWRITE_GENERATE,
+    PERMISSIONS.INTEGRATION_READ,
+    PERMISSIONS.MONITORING_READ,
+    PERMISSIONS.REPORT_READ,
+    PERMISSIONS.ALERT_READ,
+    PERMISSIONS.ALERT_UPDATE,
+    PERMISSIONS.ASSISTANT_CHAT
+  ]),
+
+  [ROLES.CONTENT_AUTHOR]: Object.freeze([
+    PERMISSIONS.PROFILE_READ,
+    PERMISSIONS.CHECK_READ,
+    PERMISSIONS.CHECK_CREATE,
+    PERMISSIONS.COPY_READ,
+    PERMISSIONS.REWRITE_GENERATE,
+    PERMISSIONS.ALERT_READ,
+    PERMISSIONS.ASSISTANT_CHAT
+  ]),
+
+  [ROLES.VIEWER]: Object.freeze([
+    PERMISSIONS.PROFILE_READ,
+    PERMISSIONS.CHECK_READ,
+    PERMISSIONS.REVIEW_READ,
+    PERMISSIONS.COPY_READ,
+    PERMISSIONS.MONITORING_READ,
+    PERMISSIONS.REPORT_READ,
+    PERMISSIONS.ALERT_READ,
+    PERMISSIONS.ASSISTANT_CHAT
+  ])
+})
+
+/**
+ * Checks whether a normalized role holds a specific permission.
+ */
+export function hasPermission(role, permission) {
+  if (!role || !permission) return false
+  const allowed = ROLE_PERMISSIONS[role]
+  return Array.isArray(allowed) && allowed.includes(permission)
+}
+
+/**
+ * Maps internal role names to the ReviewerDecisionSchema enum values.
+ */
+export function toReviewerRoleEnum(role) {
+  const allowedEnum = ['Brand Manager', 'Marketing Team', 'Compliance Officer', 'Legal Team', 'Brand Team']
+  if (allowedEnum.includes(role)) return role
+  if (role === ROLES.ADMIN) return 'Brand Manager'
+  return 'Brand Team'
+}

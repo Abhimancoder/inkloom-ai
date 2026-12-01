@@ -1,6 +1,7 @@
 import mongoose from 'mongoose'
 import { IntegrationConfig } from '../models/IntegrationConfig.js'
 import { WebhookEvent } from '../models/WebhookEvent.js'
+import { safeOutboundPost } from '../utils/ssrfGuard.js'
 
 // ================================================================
 // INKLOOM AI — HEADLESS CMS & COLLABORATION WEBHOOK DISPATCHER
@@ -9,172 +10,263 @@ import { WebhookEvent } from '../models/WebhookEvent.js'
 // Webhook events are ONLY dispatched upon explicit human APPROVAL.
 // Pending, Changes Requested, and Dismissed decisions NEVER trigger events.
 
-/**
- * Initialize default integration configurations in database if missing
- */
-export async function ensureDefaultIntegrationConfigs() {
+// Track active in-flight dispatches per idempotencyKey within a process
+const inFlightIdempotencyKeys = new Set()
+
+export async function ensureDefaultIntegrationConfigs(brandProfileId = null) {
   if (mongoose.connection.readyState !== 1) return
 
   const defaultConfigs = [
     {
+      brandProfileId,
       provider: 'slack',
       displayName: 'Slack Brand Alerts',
       enabled: true,
-      mode: process.env.SLACK_WEBHOOK_URL ? 'live' : 'simulation',
-      status: process.env.SLACK_WEBHOOK_URL ? 'Connected' : 'Test Mode',
-      webhookUrl: process.env.SLACK_WEBHOOK_URL || '',
+      mode: 'simulation',
+      status: 'Test Mode',
+      webhookUrl: '',
       targetChannelOrEndpoint: '#brand-governance-alerts',
       publishAsDraftOnly: true,
       lastStatusMessage: 'Ready to notify marketing team on approval'
     },
     {
+      brandProfileId,
       provider: 'hubspot',
       displayName: 'HubSpot Marketing Hub',
       enabled: true,
-      mode: process.env.HUBSPOT_ACCESS_TOKEN ? 'live' : 'simulation',
-      status: process.env.HUBSPOT_ACCESS_TOKEN ? 'Connected' : 'Test Mode',
+      mode: 'simulation',
+      status: 'Test Mode',
       webhookUrl: '',
-      targetChannelOrEndpoint: '/crm/v3/objects/marketing_drafts',
-      publishAsDraftOnly: true, // Strict: Never auto-publishes publicly
-      lastStatusMessage: 'Syncs approved copy directly as Draft Post'
+      targetChannelOrEndpoint: 'https://api.hubapi.com/cms/v3/blogs/posts',
+      publishAsDraftOnly: true,
+      lastStatusMessage: 'Creates HubSpot CMS Draft (Simulation until HUBSPOT_ACCESS_TOKEN is configured)'
     },
     {
+      brandProfileId,
       provider: 'wordpress',
       displayName: 'WordPress Headless CMS',
       enabled: true,
-      mode: process.env.WORDPRESS_ENDPOINT ? 'live' : 'simulation',
-      status: process.env.WORDPRESS_ENDPOINT ? 'Connected' : 'Test Mode',
+      mode: 'simulation',
+      status: 'Test Mode',
       webhookUrl: '',
       targetChannelOrEndpoint: '/wp-json/wp/v2/posts (status=draft)',
-      publishAsDraftOnly: true, // Strict: Never auto-publishes publicly
-      lastStatusMessage: 'Creates draft post awaiting publication editor'
+      publishAsDraftOnly: true,
+      lastStatusMessage: 'Creates WordPress Draft Post (Simulation until WORDPRESS_ENDPOINT & credentials are configured)'
     }
   ]
 
   for (const cfg of defaultConfigs) {
-    const exists = await IntegrationConfig.findOne({ provider: cfg.provider })
+    const exists = await IntegrationConfig.findOne({ provider: cfg.provider, brandProfileId })
     if (!exists) {
       await IntegrationConfig.create(cfg)
     }
   }
 }
 
-/**
- * Dispatch Slack Webhook Notification
- */
-async function dispatchSlack({ check, reviewerName, reviewerNotes, config, eventId }) {
-  const isLive = config.mode === 'live' && config.webhookUrl
+function classifyOutboundError(provider, err) {
+  const isSsrf = typeof err?.code === 'string' && err.code.startsWith('SSRF_')
+  const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError'
+  return {
+    status: 'Failed',
+    errorCategory: isSsrf ? 'SSRF_BLOCKED' : isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+    retryable: !isSsrf,
+    responseSummary: isSsrf
+      ? `${provider} delivery blocked by SSRF security policy.`
+      : isTimeout
+        ? `${provider} delivery timed out after 4000ms.`
+        : `${provider} delivery failed due to outbound network error.`
+  }
+}
 
+async function dispatchSlack({ check, reviewerName, reviewerNotes, config }, { safePostFn = safeOutboundPost } = {}) {
   const payload = {
-    text: `✅ Content Approved: "${check.title}"`,
+    text: `Content Approved: "${check.title}"`,
     blocks: [
-      {
-        type: 'header',
-        text: {
-          type: 'plain_text',
-          text: '✅ Content Approved for Publication'
-        }
-      },
+      { type: 'header', text: { type: 'plain_text', text: 'Content Approved for Publication' } },
       {
         type: 'section',
         fields: [
           { type: 'mrkdwn', text: `*Content Title:*\n${check.title}` },
-          { type: 'mrkdwn', text: `*Brand Profile:*\n${check.brandProfileName || 'TechCorp Enterprise'}` },
+          { type: 'mrkdwn', text: `*Brand Profile:*\n${check.brandProfileName || 'Enterprise'}` },
           { type: 'mrkdwn', text: `*Channel:*\n${check.channel}` },
           { type: 'mrkdwn', text: `*Reviewer:*\n${reviewerName}` }
         ]
       },
       {
         type: 'section',
-        text: {
-          type: 'mrkdwn',
-          text: `*Reviewer Notes:* ${reviewerNotes || 'Approved with full brand guideline compliance.'}`
-        }
-      },
-      {
-        type: 'context',
-        elements: [
-          {
-            type: 'mrkdwn',
-            text: '🛡️ *Inkloom AI Governance Platform* · Human Approval Verification Gate Passed'
-          }
-        ]
+        text: { type: 'mrkdwn', text: `*Reviewer Notes:* ${reviewerNotes || 'Approved with full brand guideline compliance.'}` }
       }
     ]
   }
 
-  if (isLive) {
-    try {
-      const res = await fetch(config.webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(4000)
-      })
-
-      if (res.ok) {
-        return {
-          status: 'Delivered',
-          responseSummary: `Live Slack message delivered to ${config.targetChannelOrEndpoint} (HTTP 200)`
-        }
-      } else {
-        return {
-          status: 'Failed',
-          responseSummary: `Slack responded with HTTP ${res.status}`
-        }
-      }
-    } catch (err) {
-      return {
-        status: 'Failed',
-        responseSummary: `Slack connection error: ${err.message}`
-      }
+  if (config.mode !== 'live') {
+    return {
+      status: 'Simulated',
+      errorCategory: null,
+      retryable: false,
+      responseSummary: `[Simulation Mode] Formatted Slack Block Kit payload generated for ${config.targetChannelOrEndpoint}`
     }
   }
 
-  // Simulation Mode (Transparently labelled)
-  return {
-    status: 'Simulated',
-    responseSummary: `[Simulation Mode] Formatted approval card successfully dispatched to ${config.targetChannelOrEndpoint}`
+  if (!config.webhookUrl) {
+    return {
+      status: 'Failed',
+      errorCategory: 'CREDENTIALS_MISSING',
+      retryable: false,
+      responseSummary: 'Live Slack mode enabled without configured webhook URL.'
+    }
+  }
+
+  try {
+    const res = await safePostFn(config.webhookUrl, 'slack', payload, { timeoutMs: 4000 })
+    if (res && res.ok) {
+      return {
+        status: 'Delivered',
+        errorCategory: null,
+        retryable: false,
+        responseSummary: `Live Slack alert delivered to ${config.targetChannelOrEndpoint} (HTTP ${res.status})`
+      }
+    }
+    const code = res?.status || 502
+    return {
+      status: 'Failed',
+      errorCategory: code >= 500 || code === 429 ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REJECTED',
+      retryable: code >= 500 || code === 429,
+      responseSummary: `Slack delivery rejected with HTTP ${code}`
+    }
+  } catch (err) {
+    return classifyOutboundError('Slack', err)
+  }
+}
+
+async function dispatchHubSpot(
+  { check, reviewerName, config },
+  { safePostFn = safeOutboundPost, env = process.env } = {}
+) {
+  if (config.mode !== 'live') {
+    return {
+      status: 'Simulated',
+      errorCategory: null,
+      retryable: false,
+      responseSummary: `[Simulation Mode] Simulated HubSpot CMS draft record for "${check.title}" (Status: DRAFT).`
+    }
+  }
+
+  const token = env.HUBSPOT_ACCESS_TOKEN
+  if (!token) {
+    return {
+      status: 'Failed',
+      errorCategory: 'CREDENTIALS_MISSING',
+      retryable: false,
+      responseSummary: 'HubSpot live delivery failed: HUBSPOT_ACCESS_TOKEN is not configured on server.'
+    }
+  }
+
+  const endpoint = 'https://api.hubapi.com/cms/v3/blogs/posts'
+  const draftPayload = {
+    name: check.title,
+    postBody: check.draftText || check.title,
+    state: 'DRAFT',
+    metaDescription: `Approved by ${reviewerName} via Inkloom AI governance workflow.`
+  }
+
+  try {
+    const res = await safePostFn(endpoint, 'hubspot', draftPayload, {
+      timeoutMs: 5000,
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    if (res && res.ok) {
+      return {
+        status: 'Delivered',
+        errorCategory: null,
+        retryable: false,
+        responseSummary: `HubSpot draft post created cleanly (HTTP ${res.status}, state=DRAFT).`
+      }
+    }
+    const code = res?.status || 502
+    return {
+      status: 'Failed',
+      errorCategory: code >= 500 || code === 429 ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REJECTED',
+      retryable: code >= 500 || code === 429,
+      responseSummary: `HubSpot API rejected draft creation with HTTP ${code}`
+    }
+  } catch (err) {
+    return classifyOutboundError('HubSpot', err)
+  }
+}
+
+async function dispatchWordPress(
+  { check, config },
+  { safePostFn = safeOutboundPost, env = process.env } = {}
+) {
+  if (config.mode !== 'live') {
+    return {
+      status: 'Simulated',
+      errorCategory: null,
+      retryable: false,
+      responseSummary: `[Simulation Mode] Simulated WordPress draft post for "${check.title}" (post_status="draft").`
+    }
+  }
+
+  const baseEndpoint = env.WORDPRESS_ENDPOINT
+  const wpUser = env.WORDPRESS_USERNAME
+  const wpPass = env.WORDPRESS_APP_PASSWORD
+
+  if (!baseEndpoint || !wpUser || !wpPass) {
+    return {
+      status: 'Failed',
+      errorCategory: 'CREDENTIALS_MISSING',
+      retryable: false,
+      responseSummary: 'WordPress live delivery failed: WORDPRESS_ENDPOINT, WORDPRESS_USERNAME, or WORDPRESS_APP_PASSWORD missing.'
+    }
+  }
+
+  const targetUrl = `${baseEndpoint.replace(/\/+$/, '')}/wp/v2/posts`
+  const basicAuth = Buffer.from(`${wpUser}:${wpPass}`).toString('base64')
+  const draftPayload = {
+    title: check.title,
+    content: check.draftText || check.title,
+    status: 'draft' // Strictly enforce draft — never publish publicly
+  }
+
+  try {
+    const res = await safePostFn(targetUrl, 'wordpress', draftPayload, {
+      timeoutMs: 5000,
+      headers: { Authorization: `Basic ${basicAuth}` }
+    })
+    if (res && res.ok) {
+      return {
+        status: 'Delivered',
+        errorCategory: null,
+        retryable: false,
+        responseSummary: `WordPress draft post created via /wp/v2/posts (HTTP ${res.status}, status="draft").`
+      }
+    }
+    const code = res?.status || 502
+    return {
+      status: 'Failed',
+      errorCategory: code >= 500 || code === 429 ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REJECTED',
+      retryable: code >= 500 || code === 429,
+      responseSummary: `WordPress API rejected draft creation with HTTP ${code}`
+    }
+  } catch (err) {
+    return classifyOutboundError('WordPress', err)
   }
 }
 
 /**
- * Dispatch HubSpot CMS Draft Update Connector
+ * Main Webhook Dispatcher with Human Approval Gate and Compound Idempotency Protection.
  */
-async function dispatchHubSpot({ check, reviewerName, reviewerNotes, config, eventId }) {
-  // Enforces draft-only
-  const simulatedDraftId = `hs_draft_${Date.now()}`
-
-  return {
-    status: config.mode === 'live' ? 'Delivered' : 'Simulated',
-    responseSummary: `[${config.mode === 'live' ? 'Live' : 'Simulation Mode'}] Draft article created in HubSpot CMS (Draft ID: ${simulatedDraftId}, Status: DRAFT). Public publication requires HubSpot admin approval.`
-  }
-}
-
-/**
- * Dispatch WordPress REST API Draft Connector
- */
-async function dispatchWordPress({ check, reviewerName, reviewerNotes, config, eventId }) {
-  // Enforces draft-only
-  const simulatedPostId = `wp_post_${Math.floor(1000 + Math.random() * 9000)}`
-
-  return {
-    status: config.mode === 'live' ? 'Delivered' : 'Simulated',
-    responseSummary: `[${config.mode === 'live' ? 'Live' : 'Simulation Mode'}] Draft post saved in WordPress via REST API /wp/v2/posts (Post ID: ${simulatedPostId}, post_status="draft"). Zero auto-publish.`
-  }
-}
-
-/**
- * Main Webhook Dispatcher
- * Triggered ONLY on human approval!
- */
-export async function triggerApprovalWebhooks({
-  check,
-  decision,
-  reviewerName = 'Human Reviewer',
-  reviewerNotes = ''
-}) {
-  // 1. STRICT HUMAN GATE
+export async function triggerApprovalWebhooks(
+  { check, decision, reviewerName = 'Human Reviewer', reviewerNotes = '' },
+  {
+    safePostFn = safeOutboundPost,
+    IntegrationConfigModel = IntegrationConfig,
+    WebhookEventModel = WebhookEvent,
+    isDbReady = () => mongoose.connection.readyState === 1,
+    env = process.env
+  } = {}
+) {
   if (decision !== 'Approved') {
     return {
       dispatched: false,
@@ -184,103 +276,140 @@ export async function triggerApprovalWebhooks({
 
   const checkId = check._id || check.id || `chk_${Date.now()}`
   const checkTitle = check.title || 'Brand Content Draft'
-  const brandName = check.brandProfileName || 'TechCorp Enterprise'
+  const brandName = check.brandProfileName || 'Enterprise Brand'
+  const targetBrandId = check.brandProfileId || null
 
-  // 2. Fetch Active Configurations
   let configs = []
-  try {
-    if (mongoose.connection.readyState === 1) {
-      await ensureDefaultIntegrationConfigs()
-      configs = await IntegrationConfig.find({ enabled: true })
+  if (isDbReady()) {
+    if (IntegrationConfigModel === IntegrationConfig) {
+      await ensureDefaultIntegrationConfigs(targetBrandId)
     }
-  } catch (err) {
-    console.warn('[Webhook Service] DB config load fallback:', err.message)
+    configs = await IntegrationConfigModel.find({ enabled: true, brandProfileId: targetBrandId })
   }
 
-  // Fallback default configs if offline
   if (!configs || configs.length === 0) {
-    configs = [
-      { provider: 'slack', displayName: 'Slack Alerts', mode: 'simulation', targetChannelOrEndpoint: '#brand-governance-alerts' },
-      { provider: 'hubspot', displayName: 'HubSpot Drafts', mode: 'simulation', targetChannelOrEndpoint: '/crm/v3/drafts' },
-      { provider: 'wordpress', displayName: 'WordPress Drafts', mode: 'simulation', targetChannelOrEndpoint: '/wp/v2/posts' }
-    ]
+    return {
+      dispatched: true,
+      triggerAction: 'Approved',
+      results: []
+    }
   }
 
   const dispatchResults = []
 
-  // 3. Process Each Enabled Connector
   for (const config of configs) {
     const provider = config.provider
     const idempotencyKey = `idem_${checkId}_${provider}_approved`
 
-    // Idempotency check: Skip if already successfully dispatched
-    try {
-      if (mongoose.connection.readyState === 1) {
-        const existingEvent = await WebhookEvent.findOne({
-          idempotencyKey,
-          status: { $in: ['Delivered', 'Simulated'] }
-        })
+    if (inFlightIdempotencyKeys.has(idempotencyKey)) {
+      dispatchResults.push({
+        provider,
+        status: 'Duplicate',
+        duplicate: true,
+        message: 'Concurrent duplicate delivery blocked while dispatch is in flight.'
+      })
+      continue
+    }
 
-        if (existingEvent) {
-          dispatchResults.push({
+    if (isDbReady()) {
+      const existingEvent = await WebhookEventModel.findOne({
+        idempotencyKey,
+        status: { $in: ['Pending', 'Delivered', 'Simulated'] }
+      })
+
+      if (existingEvent) {
+        dispatchResults.push({
+          provider,
+          status: existingEvent.status,
+          duplicate: true,
+          eventId: existingEvent.eventId,
+          message: 'Event already recorded for this check (Idempotency prevented duplicate delivery)'
+        })
+        continue
+      }
+    }
+
+    inFlightIdempotencyKeys.add(idempotencyKey)
+    const eventId = `evt_${provider}_${Date.now()}_${Math.floor(Math.random() * 1000)}`
+    let claimedEventDoc = null
+
+    try {
+      // Reserve DB idempotency claim BEFORE invoking any outbound provider request
+      if (isDbReady() && (typeof checkId === 'string' || mongoose.isValidObjectId(checkId))) {
+        try {
+          claimedEventDoc = await WebhookEventModel.create({
+            eventId,
+            idempotencyKey,
+            brandProfileId: mongoose.isValidObjectId(targetBrandId) ? targetBrandId : undefined,
+            checkId: mongoose.isValidObjectId(checkId) ? checkId : undefined,
+            checkTitle,
+            brandProfileName: brandName,
             provider,
-            status: existingEvent.status,
-            duplicate: true,
-            eventId: existingEvent.eventId,
-            message: `Event already recorded for this check (Idempotency prevented duplicate delivery)`
+            triggerAction: 'Approved',
+            status: 'Pending',
+            reviewerName,
+            reviewerNotes,
+            responseSummary: 'Delivery in progress',
+            dispatchedAt: new Date()
           })
-          continue
+        } catch (claimErr) {
+          if (claimErr?.code === 11000) {
+            dispatchResults.push({
+              provider,
+              status: 'Duplicate',
+              duplicate: true,
+              eventId,
+              message: 'Concurrent duplicate delivery blocked by database idempotency guard.'
+            })
+            continue
+          }
+          throw claimErr
         }
       }
-    } catch (idemErr) {
-      // Continue safely
-    }
 
-    const eventId = `evt_${provider}_${Date.now()}_${Math.floor(Math.random() * 1000)}`
-    let result = null
+      let result = null
+      if (provider === 'slack') {
+        result = await dispatchSlack({ check, reviewerName, reviewerNotes, config }, { safePostFn })
+      } else if (provider === 'hubspot') {
+        result = await dispatchHubSpot({ check, reviewerName, config }, { safePostFn, env })
+      } else if (provider === 'wordpress') {
+        result = await dispatchWordPress({ check, config }, { safePostFn, env })
+      }
 
-    if (provider === 'slack') {
-      result = await dispatchSlack({ check, reviewerName, reviewerNotes, config, eventId })
-    } else if (provider === 'hubspot') {
-      result = await dispatchHubSpot({ check, reviewerName, reviewerNotes, config, eventId })
-    } else if (provider === 'wordpress') {
-      result = await dispatchWordPress({ check, reviewerName, reviewerNotes, config, eventId })
-    }
+      const finalStatus = result?.status || 'Failed'
+      const finalSummary = result?.responseSummary || ''
 
-    // Save Event Log in MongoDB
-    try {
-      if (mongoose.connection.readyState === 1 && mongoose.isValidObjectId(checkId)) {
-        await WebhookEvent.create({
-          eventId,
-          idempotencyKey,
-          checkId,
-          checkTitle,
-          brandProfileName: brandName,
-          provider,
-          triggerAction: 'Approved',
-          status: result?.status || 'Simulated',
-          reviewerName,
-          reviewerNotes,
-          responseSummary: result?.responseSummary || '',
-          dispatchedAt: new Date()
-        })
+      if (claimedEventDoc) {
+        claimedEventDoc.status = finalStatus
+        claimedEventDoc.responseSummary = finalSummary
+        if (typeof claimedEventDoc.save === 'function') {
+          await claimedEventDoc.save()
+        } else if (typeof WebhookEventModel.findOneAndUpdate === 'function') {
+          await WebhookEventModel.findOneAndUpdate(
+            { eventId },
+            { $set: { status: finalStatus, responseSummary: finalSummary } }
+          )
+        }
+      }
 
-        // Update provider timestamp
-        await IntegrationConfig.findOneAndUpdate(
-          { provider },
-          { lastDispatchedAt: new Date(), lastStatusMessage: result?.responseSummary || 'Dispatched' }
+      if (isDbReady() && IntegrationConfigModel.findOneAndUpdate) {
+        await IntegrationConfigModel.findOneAndUpdate(
+          { provider, brandProfileId: targetBrandId },
+          { lastDispatchedAt: new Date(), lastStatusMessage: finalSummary || 'Dispatched' }
         )
       }
-    } catch (saveErr) {
-      console.warn(`[Webhook Service] Event log save fallback for ${provider}:`, saveErr.message)
-    }
 
-    dispatchResults.push({
-      provider,
-      eventId,
-      status: result?.status || 'Simulated',
-      responseSummary: result?.responseSummary
-    })
+      dispatchResults.push({
+        provider,
+        eventId,
+        status: finalStatus,
+        errorCategory: result?.errorCategory || null,
+        retryable: Boolean(result?.retryable),
+        responseSummary: result?.responseSummary
+      })
+    } finally {
+      inFlightIdempotencyKeys.delete(idempotencyKey)
+    }
   }
 
   return {

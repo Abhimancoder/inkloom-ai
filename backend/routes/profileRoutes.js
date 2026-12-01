@@ -1,122 +1,147 @@
 import express from 'express'
-import mongoose from 'mongoose'
 import { BrandProfile } from '../models/BrandProfile.js'
+import { User } from '../models/User.js'
+import { PERMISSIONS, ROLES } from '../constants/roles.js'
+import {
+  authenticate,
+  authorize,
+  requireBrandAccess,
+  applyBrandScopeFilter
+} from '../middleware/auth.js'
+import { requireDbReady } from '../middleware/dbReady.js'
+import {
+  validateObjectIdParam,
+  validateProfilePayload
+} from '../middleware/validate.js'
 
-const router = express.Router()
+export function createProfileRouter({
+  rateLimiters,
+  dbReadyMiddleware = requireDbReady,
+  UserModel = User,
+  authMiddleware = authenticate
+} = {}) {
+  const router = express.Router()
+  const readLim = rateLimiters?.readLimiter || ((_req, _res, next) => next())
+  const writeLim = rateLimiters?.writeLimiter || ((_req, _res, next) => next())
 
-// GET /api/profiles - List all brand profiles
-router.get('/', async (req, res) => {
-  try {
-    let profiles = await BrandProfile.find().sort({ createdAt: -1 })
+  // GET /api/profiles - List authorized brand profiles
+  router.get(
+    '/',
+    authMiddleware,
+    readLim,
+    authorize(PERMISSIONS.PROFILE_READ),
+    dbReadyMiddleware,
+    async (req, res, next) => {
+      try {
+        const filter = applyBrandScopeFilter(req.user, {}, '_id')
+        let profiles = await BrandProfile.find(filter).sort({ createdAt: -1 })
 
-    // Auto-seed default TechCorp if database is brand new
-    if (profiles.length === 0) {
-      const defaultProfile = await BrandProfile.create({
-        name: 'TechCorp Enterprise',
-        industry: 'Enterprise Software & Cloud',
-        status: 'Active',
-        tone: 'Professional, authoritative, customer-focused, innovative',
-        restrictedPhrases: [
-          'cheap',
-          'guarantee',
-          'best in class',
-          'miracle',
-          '100% bug-free',
-          'revolutionary'
-        ],
-        requiredTerms: [
-          'TechCorp Solutions',
-          'enterprise-grade',
-          'governance platform'
-        ],
-        approvedClaims: [
-          'Trusted by 500+ enterprises worldwide',
-          'SOC-2 Type II and ISO 27001 compliant',
-          'Reduces review turnaround time by up to 60%'
-        ],
-        visualGuidance: 'Use dark navy (#142B4A) for primary surfaces. Always pair logo with clear minimum spacing.'
-      })
+        // Auto-seed defaults ONLY when database is empty and caller is Admin
+        if (profiles.length === 0 && req.user.role === ROLES.ADMIN) {
+          const totalProfiles = await BrandProfile.countDocuments()
+          if (totalProfiles === 0) {
+            const defaultProfile = await BrandProfile.create({
+              name: 'TechCorp Enterprise',
+              industry: 'Enterprise Software & Cloud',
+              status: 'Active',
+              tone: 'Professional, authoritative, customer-focused, innovative',
+              restrictedPhrases: ['cheap', 'guarantee', 'best in class', 'miracle', '100% bug-free', 'revolutionary'],
+              requiredTerms: ['TechCorp Solutions', 'enterprise-grade', 'governance platform'],
+              approvedClaims: [
+                'Trusted by 500+ enterprises worldwide',
+                'SOC-2 Type II and ISO 27001 compliant',
+                'Reduces review turnaround time by up to 60%'
+              ],
+              visualGuidance: 'Use dark navy (#142B4A) for primary surfaces. Always pair logo with clear minimum spacing.'
+            })
 
-      const startupProfile = await BrandProfile.create({
-        name: 'StartupXYZ',
-        industry: 'Fintech & Payments',
-        status: 'Draft',
-        tone: 'Friendly, transparent, empowering, simple',
-        restrictedPhrases: ['no risk', 'free money', 'get rich', 'foolproof'],
-        requiredTerms: ['StartupXYZ Pay', 'bank-grade encryption'],
-        approvedClaims: ['Over $50M in secure transactions processed'],
-        visualGuidance: 'Minimalist white cards, clean typography.'
-      })
+            const startupProfile = await BrandProfile.create({
+              name: 'StartupXYZ',
+              industry: 'Fintech & Payments',
+              status: 'Draft',
+              tone: 'Friendly, transparent, empowering, simple',
+              restrictedPhrases: ['no risk', 'free money', 'get rich', 'foolproof'],
+              requiredTerms: ['StartupXYZ Pay', 'bank-grade encryption'],
+              approvedClaims: ['Over $50M in secure transactions processed'],
+              visualGuidance: 'Minimalist white cards, clean typography.'
+            })
 
-      profiles = [defaultProfile, startupProfile]
+            profiles = [defaultProfile, startupProfile]
+          }
+        }
+
+        res.status(200).json({ success: true, data: profiles })
+      } catch (error) {
+        next(error)
+      }
     }
+  )
 
-    res.status(200).json({ success: true, data: profiles })
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message })
-  }
-})
+  // POST /api/profiles - Create a brand profile (strictly validated allowlist)
+  router.post(
+    '/',
+    authMiddleware,
+    writeLim,
+    authorize(PERMISSIONS.PROFILE_CREATE),
+    dbReadyMiddleware,
+    validateProfilePayload(true),
+    async (req, res, next) => {
+      try {
+        const newProfile = await BrandProfile.create(req.validatedBody)
 
-// POST /api/profiles - Create a brand profile
-router.post('/', async (req, res) => {
-  try {
-    const {
-      name,
-      industry,
-      tone,
-      restrictedPhrases,
-      requiredTerms,
-      approvedClaims,
-      visualGuidance,
-      brandColors,
-      typography,
-      logoGuidance,
-      imageryGuidelines
-    } = req.body
+        // Associate newly created brand with non-admin creator so subsequent reads/updates work immediately
+        if (req.user.role !== ROLES.ADMIN && UserModel) {
+          if (typeof UserModel.findByIdAndUpdate === 'function') {
+            await UserModel.findByIdAndUpdate(req.user.id, { $addToSet: { brandIds: newProfile._id } })
+          } else if (typeof UserModel.findById === 'function') {
+            const creator = await UserModel.findById(req.user.id)
+            if (creator && Array.isArray(creator.brandIds)) {
+              const newIdStr = String(newProfile._id)
+              if (!creator.brandIds.map((b) => String(b)).includes(newIdStr)) {
+                creator.brandIds.push(newProfile._id)
+                if (typeof creator.save === 'function') await creator.save()
+              }
+            }
+          }
+        }
 
-    if (!name) {
-      return res.status(400).json({ success: false, error: 'Brand name is required' })
+        res.status(201).json({ success: true, data: newProfile })
+      } catch (error) {
+        next(error)
+      }
     }
+  )
 
-    const newProfile = await BrandProfile.create({
-      name,
-      industry: industry || 'General',
-      tone: tone || 'Professional',
-      restrictedPhrases: Array.isArray(restrictedPhrases) ? restrictedPhrases : [],
-      requiredTerms: Array.isArray(requiredTerms) ? requiredTerms : [],
-      approvedClaims: Array.isArray(approvedClaims) ? approvedClaims : [],
-      visualGuidance: visualGuidance || '',
-      brandColors: Array.isArray(brandColors) ? brandColors : [{ name: 'Primary', hex: '#142B4A', role: 'Primary' }],
-      typography: typography || { primaryFont: 'Inter, sans-serif' },
-      logoGuidance: logoGuidance || {},
-      imageryGuidelines: imageryGuidelines || {}
-    })
+  // PUT /api/profiles/:id - Update an existing brand profile (Protected against mass assignment & cross-brand IDOR)
+  router.put(
+    '/:id',
+    authMiddleware,
+    writeLim,
+    authorize(PERMISSIONS.PROFILE_UPDATE),
+    dbReadyMiddleware,
+    validateObjectIdParam('id'),
+    requireBrandAccess((req) => req.params.id),
+    validateProfilePayload(false),
+    async (req, res, next) => {
+      try {
+        const updated = await BrandProfile.findByIdAndUpdate(
+          req.params.id,
+          { $set: req.validatedBody },
+          { new: true, runValidators: true }
+        )
 
-    res.status(201).json({ success: true, data: newProfile })
-  } catch (error) {
-    res.status(400).json({ success: false, error: error.message })
-  }
-})
+        if (!updated) {
+          return res.status(404).json({ success: false, error: 'Profile not found' })
+        }
 
-// PUT /api/profiles/:id - Update an existing brand profile
-router.put('/:id', async (req, res) => {
-  try {
-    if (!mongoose.isValidObjectId(req.params.id)) {
-      return res.status(400).json({ success: false, error: 'Invalid profile ID format' })
+        res.status(200).json({ success: true, data: updated })
+      } catch (error) {
+        next(error)
+      }
     }
-    const updated = await BrandProfile.findByIdAndUpdate(req.params.id, req.body, {
-      new: true,
-      runValidators: true
-    })
+  )
 
-    if (!updated) {
-      return res.status(404).json({ success: false, error: 'Profile not found' })
-    }
+  return router
+}
 
-    res.status(200).json({ success: true, data: updated })
-  } catch (error) {
-    res.status(400).json({ success: false, error: error.message })
-  }
-})
-
-export default router
+export default createProfileRouter()

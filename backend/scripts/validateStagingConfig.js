@@ -10,6 +10,8 @@ import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { inspectMongoTarget, validateStagingIsolation } from '../config/db.js'
+import { resolveCookieSecurityPolicy } from '../routes/authRoutes.js'
+import { hasS3SdkInstalled, resolveStorageConfig } from '../config/storageConfig.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const PRODUCTION_FRONTEND_ORIGIN = 'https://inkloom-ai-snowy.vercel.app'
@@ -29,13 +31,25 @@ export function validateStagingEnvironment({
   backendEnv = {},
   frontendEnv = {},
   pythonEnv = {},
-  bundlePaths = []
+  bundlePaths = [],
+  checkSdkInstalled = hasS3SdkInstalled,
+  checkAdapterExists = () =>
+    fs.existsSync(path.resolve(path.dirname(__filename), '../services/storage/r2StorageProvider.js')) &&
+    fs.existsSync(path.resolve(path.dirname(__filename), '../services/storage/storageService.js')),
+  liveStorageVerified = false
 } = {}) {
   const results = []
 
-  // 1. Environment identifiers
+  // 1. Environment identifiers & cookie security policy
   const appEnv = (backendEnv.APP_ENV || backendEnv.ENV || '').trim().toLowerCase()
   const nodeEnv = (backendEnv.NODE_ENV || '').trim().toLowerCase()
+  let cookiePolicyError = null
+  try {
+    resolveCookieSecurityPolicy(backendEnv)
+  } catch (err) {
+    cookiePolicyError = err.message
+  }
+
   if (appEnv !== 'staging' && appEnv !== 'stage') {
     recordCheck(results, 'ENV_TAG', 'Backend staging environment marker', 'FAIL', 'APP_ENV must be set to "staging".')
   } else if (nodeEnv !== 'production') {
@@ -46,8 +60,10 @@ export function validateStagingEnvironment({
       'FAIL',
       'Hosted staging backends must set NODE_ENV="production" alongside APP_ENV="staging" to enforce Secure cookies and strict checks.'
     )
+  } else if (cookiePolicyError) {
+    recordCheck(results, 'ENV_TAG', 'Backend staging environment marker', 'FAIL', cookiePolicyError)
   } else {
-    recordCheck(results, 'ENV_TAG', 'Backend staging environment marker', 'PASS', 'APP_ENV=staging with NODE_ENV=production.')
+    recordCheck(results, 'ENV_TAG', 'Backend staging environment marker', 'PASS', 'APP_ENV=staging with NODE_ENV=production and Secure cookie policy.')
   }
 
   // 2. Database isolation check (refuses production /inkloom or localhost)
@@ -240,26 +256,81 @@ export function validateStagingEnvironment({
   }
 
   // 7. Persistent upload object storage readiness (F-10)
-  const storageBucket = (backendEnv.OBJECT_STORAGE_BUCKET || '').trim()
-  const storageProvider = (backendEnv.OBJECT_STORAGE_PROVIDER || '').trim().toLowerCase()
-  if (!storageBucket || !storageProvider) {
-    const reqPersist = String(backendEnv.REQUIRE_PERSISTENT_STORAGE || '').toLowerCase() === 'true'
+  const sdkPresent = Boolean(checkSdkInstalled())
+  const adapterPresent = Boolean(checkAdapterExists())
+  try {
+    const storagePlan = resolveStorageConfig({
+      APP_ENV: backendEnv.APP_ENV || 'staging',
+      NODE_ENV: backendEnv.NODE_ENV || 'production',
+      ...backendEnv
+    })
+
+    if (storagePlan.provider === 'r2') {
+      if (!sdkPresent) {
+        recordCheck(
+          results,
+          'UPLOAD_STORAGE',
+          'Persistent object storage',
+          'FAIL',
+          'Storage SDK "@aws-sdk/client-s3" is missing for configured private R2 storage.'
+        )
+      } else if (!adapterPresent) {
+        recordCheck(
+          results,
+          'UPLOAD_STORAGE',
+          'Persistent object storage',
+          'FAIL',
+          'Backend R2 storage adapter implementation is missing.'
+        )
+      } else if (liveStorageVerified) {
+        recordCheck(
+          results,
+          'UPLOAD_STORAGE',
+          'Persistent object storage',
+          'PASS',
+          `Private R2 storage ("${storagePlan.bucket}", region="${storagePlan.region}") verified.`
+        )
+      } else {
+        recordCheck(
+          results,
+          'UPLOAD_STORAGE',
+          'Persistent object storage',
+          'NOT VERIFIED',
+          `Private R2 SDK, adapter, and config are ready (bucket="${storagePlan.bucket}", region="${storagePlan.region}"), but live R2 bucket connectivity has NOT VERIFIED offline.`
+        )
+      }
+    } else if (storagePlan.explicitEphemeral) {
+      recordCheck(
+        results,
+        'UPLOAD_STORAGE',
+        'Persistent object storage',
+        'WARNING',
+        'Local ephemeral storage is explicitly permitted (REQUIRE_PERSISTENT_STORAGE=false); uploaded assets are NOT durable across restarts or redeploys.'
+      )
+    } else {
+      recordCheck(
+        results,
+        'UPLOAD_STORAGE',
+        'Persistent object storage',
+        'WARNING',
+        'External object storage (R2/S3) is not configured; visual uploads remain ephemeral on container disk (F-10 limitation).'
+      )
+    }
+  } catch (storageErr) {
     recordCheck(
       results,
       'UPLOAD_STORAGE',
       'Persistent object storage',
-      reqPersist ? 'FAIL' : 'WARNING',
-      'External object storage (R2/S3) is not configured; visual uploads remain ephemeral on container disk (F-10 limitation).'
+      'FAIL',
+      storageErr.message
     )
-  } else {
-    recordCheck(results, 'UPLOAD_STORAGE', 'Persistent object storage', 'PASS', `Configured provider="${storageProvider}" bucket="${storageBucket}".`)
   }
 
   // 8. Production bundle hygiene scan if built dist JS paths supplied
   if (bundlePaths.length === 0) {
     recordCheck(results, 'BUNDLE_SCAN', 'Built frontend bundle scan', 'NOT VERIFIED', 'No dist/assets/*.js files supplied to scan.')
   } else {
-    const leakPattern = /localhost:5000|localhost:8000|MONGODB_URI|mongodb\+srv|gsk_|JWT_SECRET|hooks\.slack\.com|localStorage|INTERNAL_ML_SECRET/
+    const leakPattern = /localhost:5000|localhost:8000|MONGODB_URI|mongodb\+srv|gsk_|JWT_SECRET|hooks\.slack\.com|localStorage|INTERNAL_ML_SECRET|R2_ACCESS_KEY_ID|R2_SECRET_ACCESS_KEY|r2\.cloudflarestorage\.com/
     const leakedFiles = []
     for (const filePath of bundlePaths) {
       const content = fs.readFileSync(filePath, 'utf8')

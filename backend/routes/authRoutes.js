@@ -35,6 +35,40 @@ export function parseCookies(cookieHeader) {
   return cookies
 }
 
+export function resolveCookieSecurityPolicy(env = process.env) {
+  const effectiveNodeEnv = String(env?.NODE_ENV ?? process.env.NODE_ENV ?? 'development')
+    .trim()
+    .toLowerCase()
+  const isProd = effectiveNodeEnv === 'production'
+  const rawCookieSecure = env?.COOKIE_SECURE ?? (env === process.env ? process.env.COOKIE_SECURE : undefined)
+
+  if (rawCookieSecure === undefined || rawCookieSecure === null || String(rawCookieSecure).trim() === '') {
+    return {
+      secure: isProd,
+      sameSite: isProd ? 'None' : 'Lax',
+      isSecureCrossSite: isProd
+    }
+  }
+
+  const normalized = String(rawCookieSecure).trim().toLowerCase()
+  if (normalized !== 'true' && normalized !== 'false') {
+    throw new Error('Invalid COOKIE_SECURE configuration: must be "true" or "false" when set.')
+  }
+
+  const cookieSecure = normalized === 'true'
+  if (isProd && !cookieSecure) {
+    throw new Error(
+      'Fatal security configuration error: COOKIE_SECURE cannot be "false" when NODE_ENV is "production".'
+    )
+  }
+
+  return {
+    secure: cookieSecure,
+    sameSite: cookieSecure ? 'None' : 'Lax',
+    isSecureCrossSite: cookieSecure
+  }
+}
+
 function buildCookieAttributes({ httpOnly, maxAge, isSecureCrossSite }) {
   const parts = [`Path=/api/auth`, `Max-Age=${maxAge}`]
   if (httpOnly) parts.push('HttpOnly')
@@ -47,7 +81,7 @@ function buildCookieAttributes({ httpOnly, maxAge, isSecureCrossSite }) {
 }
 
 function setSessionCookies(res, refreshToken, csrfToken, env) {
-  const isSecureCrossSite = (env?.NODE_ENV || process.env.NODE_ENV) === 'production'
+  const { isSecureCrossSite } = resolveCookieSecurityPolicy(env)
   const refreshCookie = `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshToken)}; ${buildCookieAttributes({
     httpOnly: true,
     maxAge: REFRESH_MAX_AGE_SECONDS,
@@ -62,7 +96,7 @@ function setSessionCookies(res, refreshToken, csrfToken, env) {
 }
 
 function clearSessionCookies(res, env) {
-  const isSecureCrossSite = (env?.NODE_ENV || process.env.NODE_ENV) === 'production'
+  const { isSecureCrossSite } = resolveCookieSecurityPolicy(env)
   const clearRefresh = `${REFRESH_COOKIE_NAME}=; ${buildCookieAttributes({
     httpOnly: true,
     maxAge: 0,
@@ -100,6 +134,7 @@ export function createAuthRouter({
   authMiddleware = authenticate,
   env = process.env
 } = {}) {
+  resolveCookieSecurityPolicy(env)
   const router = express.Router()
   const authLim = rateLimiters?.authLimiter || ((_req, _res, next) => next())
   const readLim = rateLimiters?.readLimiter || ((_req, _res, next) => next())

@@ -10,6 +10,8 @@ export function redactSensitiveText(text) {
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/(gsk_|sk-|pat-[a-z0-9-]+|xox[baprs]-)[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
     .replace(/https:\/\/hooks\.slack\.com\/services\/[^\s'"]+/gi, '[REDACTED_WEBHOOK_URL]')
+    .replace(/https:\/\/[a-zA-Z0-9.-]+\.r2\.cloudflarestorage\.com[^\s'"]*/gi, '[REDACTED_R2_ENDPOINT]')
+    .replace(/(X-Amz-(?:Credential|Signature|Security-Token)=)[^&\s'"]+/gi, '$1[REDACTED]')
 }
 
 /**
@@ -51,13 +53,17 @@ export function globalErrorHandler(err, req, res, _next) {
   // Log diagnostic info safely without leaking secrets
   console.error(`[Inkloom Error] ${req.method} ${req.originalUrl} -> ${status}: ${redactSensitiveText(err?.message || 'Unknown error')}`)
 
-  // Never leak 500 internals or stacks in production (or anywhere for 500s)
+  // Never leak 500 internals, storage endpoints, or stacks
   if (status >= 500) {
-    return res.status(500).json({
+    const safeServerMessage =
+      status === 502 || status === 503 || status === 504
+        ? 'A required backend dependency or storage service is temporarily unavailable.'
+        : isProd
+          ? 'An internal server error occurred.'
+          : 'An unexpected server error occurred while processing the request.'
+    return res.status(status).json({
       success: false,
-      error: isProd
-        ? 'An internal server error occurred.'
-        : 'An unexpected server error occurred while processing the request.'
+      error: safeServerMessage
     })
   }
 

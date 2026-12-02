@@ -8,6 +8,8 @@ import { createDbReadyMiddleware } from './middleware/dbReady.js'
 import { createAuthenticate } from './middleware/auth.js'
 import { globalErrorHandler, notFoundHandler } from './middleware/errorHandler.js'
 import { getDatabaseStateLabel, isDatabaseConnected } from './config/db.js'
+import { resolveCookieSecurityPolicy } from './routes/authRoutes.js'
+import { createStorageService } from './services/storage/storageService.js'
 
 import { createProfileRouter } from './routes/profileRoutes.js'
 import { createAuthRouter } from './routes/authRoutes.js'
@@ -35,12 +37,15 @@ export function createApp({
   getDbLabel = getDatabaseStateLabel,
   validateWebhookUrl,
   assistantFetchFn,
-  UserModel
+  UserModel,
+  storageService
 } = {}) {
   const uploadsDir = path.join(__dirname, 'uploads')
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true })
   }
+  resolveCookieSecurityPolicy(env)
+  const activeStorageService = storageService || createStorageService({ env, uploadsDir })
 
   const app = express()
   app.disable('x-powered-by')
@@ -106,7 +111,7 @@ export function createApp({
   // Authenticated, rate-limited, validated API routers
   app.use('/api/auth', createAuthRouter({ rateLimiters, dbReadyMiddleware, UserModel, authMiddleware, env }))
   app.use('/api/profiles', createProfileRouter({ rateLimiters, dbReadyMiddleware, UserModel, authMiddleware }))
-  app.use('/api/checks', createCheckRouter({ rateLimiters, dbReadyMiddleware, authMiddleware }))
+  app.use('/api/checks', createCheckRouter({ rateLimiters, dbReadyMiddleware, authMiddleware, storageService: activeStorageService }))
   app.use('/api/reviews', createReviewRouter({ rateLimiters, dbReadyMiddleware, authMiddleware }))
   app.use('/api/assistant', createAssistantRouter({ rateLimiters, fetchFn: assistantFetchFn, isDbReady, env, authMiddleware }))
   app.use('/api/monitoring', createMonitoringRouter({ rateLimiters, dbReadyMiddleware, authMiddleware }))

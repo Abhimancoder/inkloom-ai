@@ -117,6 +117,20 @@ const ContentCheckSchema = new mongoose.Schema(
       type: Number,
       default: null
     },
+    assetStorageProvider: {
+      type: String,
+      enum: ['local', 'r2', null],
+      default: null
+    },
+    assetObjectKey: {
+      type: String,
+      default: null
+    },
+    assetUploadStatus: {
+      type: String,
+      enum: ['ready', 'deleted', 'cleanup_pending', null],
+      default: null
+    },
     assetColorPalette: {
       type: [mongoose.Schema.Types.Mixed],
       default: []

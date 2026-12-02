@@ -2,6 +2,8 @@ import dotenv from 'dotenv'
 import mongoose from 'mongoose'
 import { connectDB } from './config/db.js'
 import { getJwtSecret } from './utils/jwt.js'
+import { resolveCookieSecurityPolicy } from './routes/authRoutes.js'
+import { resolveStorageConfig } from './config/storageConfig.js'
 import { createApp } from './app.js'
 
 dotenv.config()
@@ -18,6 +20,20 @@ const HOST = process.env.HOST || '0.0.0.0'
  */
 export async function startServer() {
   const isProd = process.env.NODE_ENV === 'production'
+
+  try {
+    resolveCookieSecurityPolicy(process.env)
+  } catch (err) {
+    console.error(`[Inkloom Startup] ${err.message}`)
+    process.exit(1)
+  }
+
+  try {
+    resolveStorageConfig(process.env)
+  } catch (err) {
+    console.error(`[Inkloom Startup] ${err.message}`)
+    process.exit(1)
+  }
 
   try {
     getJwtSecret()

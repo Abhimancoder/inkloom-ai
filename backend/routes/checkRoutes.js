@@ -31,18 +31,24 @@ import {
   verifyUploadedImageFile,
   cleanupTempFile
 } from '../utils/fileSecurity.js'
+import { createStorageService } from '../services/storage/storageService.js'
+import { redactStorageErrorMessage } from '../config/storageConfig.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const uploadsDir = path.join(__dirname, '../uploads')
+const tempUploadsDir = path.join(uploadsDir, '.tmp')
 
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true })
 }
+if (!fs.existsSync(tempUploadsDir)) {
+  fs.mkdirSync(tempUploadsDir, { recursive: true })
+}
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
-    cb(null, uploadsDir)
+    cb(null, tempUploadsDir)
   },
   filename: (_req, file, cb) => {
     cb(null, generateSafeUploadFilename(file.originalname))
@@ -70,10 +76,24 @@ const upload = multer({
   }
 })
 
-export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbReady, authMiddleware = authenticate } = {}) {
+export function createCheckRouter({
+  rateLimiters,
+  dbReadyMiddleware = requireDbReady,
+  authMiddleware = authenticate,
+  storageService = null
+} = {}) {
   const router = express.Router()
   const readLim = rateLimiters?.readLimiter || ((_req, _res, next) => next())
+  const writeLim = rateLimiters?.writeLimiter || ((_req, _res, next) => next())
   const auditLim = rateLimiters?.auditLimiter || ((_req, _res, next) => next())
+  let cachedStorageService = storageService
+
+  function getStorageService() {
+    if (!cachedStorageService) {
+      cachedStorageService = createStorageService({ uploadsDir })
+    }
+    return cachedStorageService
+  }
 
   // GET /api/checks - List paginated checks scoped to caller's authorized brands
   router.get(
@@ -123,6 +143,8 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
     upload.single('asset'),
     async (req, res, next) => {
       const uploadedPath = req.file?.path
+      let uploadedObject = null
+      let createdCheck = null
       try {
         // 1. Verify body fields after multipart parsing
         let validationFailed = false
@@ -130,7 +152,6 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
           status: (code) => ({
             json: (payload) => {
               validationFailed = true
-              cleanupTempFile(uploadedPath)
               return res.status(code).json(payload)
             }
           })
@@ -143,7 +164,6 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
         if (req.user.role !== ROLES.ADMIN) {
           const targetBrand = brandProfileId || req.user.brandIds[0]
           if (!targetBrand || !isBrandAuthorized(req.user, targetBrand)) {
-            await cleanupTempFile(uploadedPath)
             return res.status(403).json({
               success: false,
               error: 'Forbidden: access to the specified brand profile is denied.'
@@ -156,7 +176,6 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
         if (brandProfileId) {
           profile = await BrandProfile.findById(brandProfileId)
           if (!profile) {
-            await cleanupTempFile(uploadedPath)
             return res.status(404).json({ success: false, error: 'Brand profile not found' })
           }
         } else if (req.user.role === ROLES.ADMIN) {
@@ -166,22 +185,20 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
         }
 
         if (!profile) {
-          await cleanupTempFile(uploadedPath)
           return res.status(404).json({ success: false, error: 'No authorized brand profile found' })
         }
 
         if (!isBrandAuthorized(req.user, profile._id)) {
-          await cleanupTempFile(uploadedPath)
           return res.status(403).json({
             success: false,
             error: 'Forbidden: access to the specified brand profile is denied.'
           })
         }
 
-        // 4. Verify magic bytes & Sharp decoding for uploaded asset BEFORE auditing
+        // 4. Verify magic bytes & Sharp decoding on temporary disk path BEFORE auditing or object upload
         let verifiedImageInfo = null
         if (req.file) {
-          ensureWithinDirectory(uploadsDir, req.file.path)
+          ensureWithinDirectory(tempUploadsDir, req.file.path)
           const ext = path.extname(req.file.originalname).toLowerCase()
           verifiedImageInfo = await verifyUploadedImageFile(req.file.path, ext, req.file.mimetype)
         }
@@ -222,7 +239,7 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
           }
         }
 
-        // 6. Visual Asset Audit (Sharp verified + ColorThief + WCAG contrast)
+        // 6. Visual Asset Audit (Sharp verified + ColorThief + WCAG contrast) & Storage Upload
         let visualResult = null
         let assetMetadata = {
           assetUrl: null,
@@ -230,6 +247,9 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
           assetOriginalName: null,
           assetMimeType: null,
           assetSize: null,
+          assetStorageProvider: null,
+          assetObjectKey: null,
+          assetUploadStatus: null,
           assetColorPalette: [],
           assetContrastRatio: null,
           assetContrastPass: null
@@ -247,12 +267,30 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
             combinedFindings = [...combinedFindings, ...visualResult.findings]
           }
 
+          const activeStorage = getStorageService()
+          const targetKey = activeStorage.generateObjectKey({
+            brandProfileId: profile._id,
+            originalName: req.file.originalname
+          })
+          uploadedObject = await activeStorage.uploadFile({
+            key: targetKey,
+            filePath: req.file.path,
+            contentType: req.file.mimetype,
+            metadata: {
+              brandProfileId: String(profile._id),
+              verifiedFormat: verifiedImageInfo.format
+            }
+          })
+
           assetMetadata = {
             assetUrl: null,
-            assetFilename: path.basename(req.file.path),
+            assetFilename: path.basename(uploadedObject.key),
             assetOriginalName: path.basename(req.file.originalname),
             assetMimeType: req.file.mimetype,
-            assetSize: req.file.size,
+            assetSize: uploadedObject.size ?? req.file.size,
+            assetStorageProvider: uploadedObject.provider,
+            assetObjectKey: uploadedObject.key,
+            assetUploadStatus: 'ready',
             assetColorPalette: visualResult?.extractedPalette || [],
             assetContrastRatio: visualResult?.contrast?.ratio ?? null,
             assetContrastPass: visualResult?.contrast?.passes ?? null
@@ -283,7 +321,7 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
           fleschKincaidGrade: nlpMetrics?.fleschKincaidGrade ?? 8.5
         }
 
-        const newCheck = await ContentCheck.create({
+        createdCheck = await ContentCheck.create({
           title,
           channel,
           brandProfileId: profile._id,
@@ -306,22 +344,22 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
         })
 
         if (assetMetadata.assetFilename) {
-          newCheck.assetUrl = `/api/checks/${newCheck._id}/asset`
-          if (typeof newCheck.save === 'function') {
-            await newCheck.save()
+          createdCheck.assetUrl = `/api/checks/${createdCheck._id}/asset`
+          if (typeof createdCheck.save === 'function') {
+            await createdCheck.save()
           }
         }
 
         const findingsWithCheckId = combinedFindings.map((f) => ({
           ...f,
-          checkId: newCheck._id
+          checkId: createdCheck._id
         }))
         const savedFindings = await Finding.insertMany(findingsWithCheckId)
 
         res.status(201).json({
           success: true,
           data: {
-            check: newCheck,
+            check: createdCheck,
             findings: savedFindings,
             mlInsights,
             visualAnalytics,
@@ -330,8 +368,38 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
           }
         })
       } catch (error) {
-        await cleanupTempFile(uploadedPath)
+        if (createdCheck?._id && typeof ContentCheck.findByIdAndDelete === 'function') {
+          try {
+            await ContentCheck.findByIdAndDelete(createdCheck._id)
+          } catch (dbRollbackErr) {
+            console.error('[Inkloom Storage] Failed to roll back partial ContentCheck record after error:', {
+              checkId: String(createdCheck._id),
+              error: redactStorageErrorMessage(dbRollbackErr)
+            })
+          }
+        }
+
+        if (uploadedObject?.key) {
+          try {
+            await getStorageService().deleteObject({
+              key: uploadedObject.key,
+              provider: uploadedObject.provider
+            })
+            console.warn('[Inkloom Storage] Compensating object deletion succeeded after database persistence failure:', {
+              provider: uploadedObject.provider,
+              key: uploadedObject.key
+            })
+          } catch (compensateErr) {
+            console.error('[Inkloom Storage] RECONCILIATION_REQUIRED: compensating deletion failed after database error:', {
+              provider: uploadedObject.provider,
+              key: uploadedObject.key,
+              error: redactStorageErrorMessage(compensateErr)
+            })
+          }
+        }
         next(error)
+      } finally {
+        await cleanupTempFile(uploadedPath)
       }
     }
   )
@@ -380,35 +448,139 @@ export function createCheckRouter({ rateLimiters, dbReadyMiddleware = requireDbR
           return res.status(403).json({ success: false, error: 'Forbidden: access denied for this brand asset.' })
         }
 
-        const storedName = check.assetFilename || (check.assetUrl?.startsWith('/uploads/') ? path.basename(check.assetUrl) : null)
-        if (!storedName) {
+        if (check.assetUploadStatus === 'deleted') {
           return res.status(404).json({ success: false, error: 'No visual asset is attached to this check.' })
         }
 
-        const safeFilename = path.basename(storedName)
-        const safePath = ensureWithinDirectory(uploadsDir, path.join(uploadsDir, safeFilename))
+        const targetProvider = check.assetStorageProvider || 'local'
+        const targetKey =
+          check.assetObjectKey ||
+          check.assetFilename ||
+          (check.assetUrl?.startsWith('/uploads/') ? path.basename(check.assetUrl) : null)
 
-        try {
-          await fs.promises.access(safePath, fs.constants.R_OK)
-        } catch {
-          return res.status(404).json({
-            success: false,
-            error: 'Uploaded asset file is unavailable (ephemeral local container storage may have reset).'
-          })
+        if (!targetKey) {
+          return res.status(404).json({ success: false, error: 'No visual asset is attached to this check.' })
         }
 
-        const ext = path.extname(safeFilename).toLowerCase()
+        const ext = path.extname(targetKey).toLowerCase()
         const mimeList = ALLOWED_IMAGE_MIME_BY_EXT[ext]
         if (!mimeList) {
           return res.status(400).json({ success: false, error: 'Unsupported stored asset extension.' })
         }
 
+        const activeStorage = getStorageService()
+        activeStorage.validateKey(targetKey, targetProvider)
+        const { stream, contentLength } = await activeStorage.getObjectStream({
+          key: targetKey,
+          provider: targetProvider
+        })
+
         res.setHeader('Content-Type', check.assetMimeType || mimeList[0])
         res.setHeader('Content-Security-Policy', "default-src 'none'")
         res.setHeader('X-Content-Type-Options', 'nosniff')
         res.setHeader('Cache-Control', 'private, no-store')
-        return res.sendFile(safePath)
+        if (typeof contentLength === 'number' && Number.isFinite(contentLength) && contentLength >= 0) {
+          res.setHeader('Content-Length', String(contentLength))
+        }
+
+        stream.on('error', (streamErr) => {
+          if (!res.headersSent) {
+            return next(streamErr)
+          }
+          res.destroy(streamErr)
+        })
+
+        return stream.pipe(res)
       } catch (error) {
+        if (error?.code === 'STORAGE_OBJECT_NOT_FOUND' || error?.status === 404) {
+          return res.status(404).json({
+            success: false,
+            error: error.message || 'Visual asset is unavailable.'
+          })
+        }
+        next(error)
+      }
+    }
+  )
+
+  // DELETE /api/checks/:id/asset - Authenticated & brand-scoped asset deletion with safe DB update ordering
+  router.delete(
+    '/:id/asset',
+    authMiddleware,
+    writeLim,
+    authorize(PERMISSIONS.CHECK_DELETE),
+    dbReadyMiddleware,
+    validateObjectIdParam('id'),
+    async (req, res, next) => {
+      let objectDeleted = false
+      let targetProvider = null
+      let targetKey = null
+      try {
+        const check = await ContentCheck.findById(req.params.id)
+        if (!check) {
+          return res.status(404).json({ success: false, error: 'Content check not found' })
+        }
+
+        if (!isBrandAuthorized(req.user, check.brandProfileId)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: access denied for this brand asset.' })
+        }
+
+        targetProvider = check.assetStorageProvider || 'local'
+        targetKey =
+          check.assetObjectKey ||
+          check.assetFilename ||
+          (check.assetUrl?.startsWith('/uploads/') ? path.basename(check.assetUrl) : null)
+
+        if (!targetKey || check.assetUploadStatus === 'deleted') {
+          return res.status(404).json({ success: false, error: 'No visual asset is attached to this check.' })
+        }
+
+        const activeStorage = getStorageService()
+        activeStorage.validateKey(targetKey, targetProvider)
+        await activeStorage.deleteObject({ key: targetKey, provider: targetProvider })
+        objectDeleted = true
+
+        const clearedFields = {
+          assetUrl: null,
+          assetFilename: null,
+          assetOriginalName: null,
+          assetMimeType: null,
+          assetSize: null,
+          assetStorageProvider: null,
+          assetObjectKey: null,
+          assetUploadStatus: 'deleted',
+          assetColorPalette: [],
+          assetContrastRatio: null,
+          assetContrastPass: null
+        }
+
+        if (typeof ContentCheck.findByIdAndUpdate === 'function') {
+          await ContentCheck.findByIdAndUpdate(req.params.id, { $set: clearedFields }, { new: true })
+        } else {
+          Object.assign(check, clearedFields)
+          if (typeof check.save === 'function') {
+            await check.save()
+          }
+        }
+
+        return res.status(200).json({
+          success: true,
+          message: 'Visual asset removed cleanly.',
+          data: {
+            checkId: String(check._id),
+            deleted: true,
+            provider: targetProvider
+          }
+        })
+      } catch (error) {
+        if (objectDeleted) {
+          console.error('[Inkloom Storage] RECONCILIATION_REQUIRED: storage object deleted but ContentCheck metadata update failed:', {
+            checkId: req.params.id,
+            provider: targetProvider,
+            key: targetKey,
+            error: redactStorageErrorMessage(error)
+          })
+        }
         next(error)
       }
     }

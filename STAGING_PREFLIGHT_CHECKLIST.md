@@ -21,7 +21,7 @@
 - [ ] `provider_1` dropped & composite `{ provider: 1, brandProfileId: 1 }` unique index built
 - [ ] `WebhookEvent` partial unique index `{ status: { $in: ["Pending", "Delivered", "Simulated"] } }` built
 - [ ] Staging test accounts created cleanly via `backend/scripts/provisionUser.js`
-- [ ] Ephemeral container disk limitation (`F-10`) acknowledged — or private R2/S3 bucket approved & configured (`REQUIRE_PERSISTENT_STORAGE=true`)
+- [ ] Persistent private R2 storage configured (`UPLOAD_STORAGE=r2`, `REQUIRE_PERSISTENT_STORAGE=true`, `R2_*`) — OR ephemeral local disk explicitly permitted (`REQUIRE_PERSISTENT_STORAGE=false`) for temporary smoke tests only
 
 ## 4. Go / No-Go Release Approval
 - [ ] Explicit user sign-off obtained before running `git commit`, cloud deployment, Atlas staging creation, or R2/S3 provisioning

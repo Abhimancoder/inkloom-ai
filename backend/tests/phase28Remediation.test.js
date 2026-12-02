@@ -145,6 +145,8 @@ test('F-04: HttpOnly refresh cookies, production SameSite=None; Secure, CSRF enf
   const prodApp = createApp({
     env: {
       NODE_ENV: 'production',
+      APP_ENV: 'staging',
+      REQUIRE_PERSISTENT_STORAGE: 'false',
       ALLOWED_ORIGINS: 'https://inkloom-ai-snowy.vercel.app'
     },
     UserModel,

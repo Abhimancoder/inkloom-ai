@@ -27,6 +27,8 @@ const COPY_B_ID = '507f1f77bcf86cd799439044'
 function startTestApp({ dbReady = true, rateLimiters, validateWebhookUrl } = {}) {
   const env = {
     NODE_ENV: 'production',
+    APP_ENV: 'staging',
+    REQUIRE_PERSISTENT_STORAGE: 'false',
     JWT_SECRET: TEST_JWT_SECRET,
     ALLOWED_ORIGINS: 'https://inkloom-ai-snowy.vercel.app'
   }

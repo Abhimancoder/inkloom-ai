@@ -88,6 +88,8 @@ function startAppServer({ UserModel, envOverrides = {} }) {
   process.env.JWT_SECRET = TEST_JWT_SECRET
   const env = {
     NODE_ENV: 'production',
+    APP_ENV: 'staging',
+    REQUIRE_PERSISTENT_STORAGE: 'false',
     JWT_SECRET: TEST_JWT_SECRET,
     ALLOWED_ORIGINS: 'https://inkloom-ai-snowy.vercel.app',
     ...envOverrides

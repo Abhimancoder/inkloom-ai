@@ -38,5 +38,14 @@
    - Reload browser tab -> confirm silent `POST /api/auth/refresh` sends cookie + `X-CSRF-Token` -> `200` (`403` when header missing/mismatched).
    - Sign out -> confirm immediate subsequent API call & refresh both return `401`.
    - Test across Chrome + Safari/Firefox (evaluate Option B same-site custom subdomains `staging-app.*` + `staging-api.*` if third-party cookie shields block cross-site reload).
-3. Test visual upload + `GET /api/checks/:id/asset` Blob preview + cross-brand Brand B `403` denial (`F-10` non-persistence caveat acknowledged).
+3. Test visual upload + `GET /api/checks/:id/asset` Blob preview + cross-brand Brand B `403` denial + `DELETE /api/checks/:id/asset` (`R2_BUCKET_NAME` private R2 mode or explicit `REQUIRE_PERSISTENT_STORAGE=false` ephemeral caveat).
 4. Test Monitoring (`MonitoringView` brand + `contentSnapshot`), Admin Global vs Brand `IntegrationsView` scope, RAG rewrite (`GROQ_API_KEY` or fallback), and simulation-mode webhook approval idempotency.
+
+## 3. R2 / MongoDB Consistency Window & Recovery Procedure (`R2-AUD-03`)
+Inkloom AI uses single-request compensating rollback rather than complex distributed 2PC transactions:
+- **Upload Failure:** Validation/audit failures never call R2; R2 upload failures abort before `ContentCheck.create()`. If `ContentCheck.create()` fails *after* R2 upload succeeds, the backend executes a compensating `DeleteObjectCommand` (`finally` always deletes `.tmp` files).
+- **Deletion Order:** `DELETE /api/checks/:id/asset` deletes the R2 object **first** (`404`/`NoSuchKey` is idempotent) before clearing MongoDB asset fields. If R2 deletion fails (`502`/`504`), the DB pointer stays intact for retry.
+- **Partial-Failure Recovery (`RECONCILIATION_REQUIRED`):**
+  1. If a hard `SIGKILL`/OOM occurs between R2 `PutObject` and MongoDB write, or compensating cleanup / post-delete DB update fails, logs record `[Inkloom Storage] RECONCILIATION_REQUIRED` with `{ provider, key }`.
+  2. For a failed DB clear after object deletion, retry `DELETE /api/checks/:id/asset` cleanly (idempotent on missing objects).
+  3. For rare `PutObject` orphans from `SIGKILL`, verify `assetObjectKey` absence in `db.contentchecks.findOne({ assetObjectKey: "<key>" })` before removing the unreferenced key from the private staging bucket.
